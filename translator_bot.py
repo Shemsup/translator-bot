@@ -783,11 +783,12 @@ def callback():
 def health():
     ip = request.headers.get("X-Forwarded-For", request.remote_addr)
     print(f"💓 Health Ping received from {ip}")
-    return "OK", 200
+    return f"OK ({TRANSLATE_PROMPT_VERSION})", 200
 
 @app.route("/debug-config", methods=["GET"])
 def debug_config():
     return {
+        "PROMPT_VERSION": TRANSLATE_PROMPT_VERSION,
         "ALLOWED_USER_ID": ALLOWED_USER_ID,
         "GEAR_USER_ID": GEAR_USER_ID,
         "DRIVE_FOLDER_ID": DRIVE_FOLDER_ID,
