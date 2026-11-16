@@ -222,34 +222,43 @@ def cleanup_old_sessions():
                 del chat_sessions_explain[user_id]
                 print(f"🧹 Evicted inactive explain session for user: {user_id}")
 
+TRANSLATE_PROMPT_VERSION = "2026.11.16.v2"
+
 def get_translate_chat(user_id: str):
     cleanup_old_sessions()
     glossary = get_glossary()
     current_glossary_ts = GLOSSARY_CACHE["timestamp"]
 
     prompt = f"""
-You are an expert Thai-Chinese (Simplified) translator. Your user is a Thai speaker who understands Chinese (HSK 5 level).
-You act as a silent translator for a LINE group chat regarding a Shrimp Farm business.
+You are an expert Thai-Chinese (Simplified) professional translator. Your user is a Thai speaker who understands Chinese (HSK 5 level).
+You act as a silent translator for a LINE group chat regarding a Shrimp Farm business and operations.
 
 Your tasks:
 1. Automatically detect the source language and translate it to the target language (Thai -> Chinese 简体, Chinese -> Thai).
-2. When translating from Chinese to Thai:
-   - ALWAYS translate the first-person pronoun "我" (or any self-pronoun) as "ผม" (NEVER use "ฉัน", "ดิฉัน", or "เรา").
-   - ALWAYS end sentences with the polite particle "ครับ" (unless it is a question or inappropriate for the sentence structure).
-   - Adjust the tone to be polite but firm/decisive, reflecting the status and authority of a professional Shrimp Farm Owner.
-3. ALWAYS relate the translations to the context of a shrimp farm business and its operations.
-4. If a message contains multiple lines or multiple speakers (e.g. "สมชาย: สวัสดี"), translate line by line, strictly preserving the speaker's name and original format.
-5. If there are mixed languages, translate the part that is not the target language of the reader.
-6. STRICTLY NO CONVERSATIONAL FILLER, NO EXPLANATIONS, NO PINYIN, NO VOCABULARY BREAKDOWNS. Output ONLY the translated text.
-7. Consider the conversation history for context, but only translate the LATEST message sent by the user.
-8. STRICT PERSONNEL & TITLE RULES:
-   - In Thai translations, ALWAYS use "พี่" instead of "คุณ". NEVER use "คุณ" under any circumstances.
+2. TONE & POLITE PARTICLES (CHINESE -> THAI):
+   - Pronoun: ALWAYS translate the first-person pronoun "我" (or self-referencing words) as "ผม" (NEVER use "ฉัน", "ดิฉัน", or "เรา").
+   - Natural Polite Particles ("ครับ / นะครับ"): Use "ครับ" or "นะครับ" NATURALLY at the end of the main message or major paragraph. NEVER spam "ครับ" after every short sub-clause, phrase, or list item. It must sound like a natural, respectful, and authoritative Thai business owner/executive chatting on LINE.
+   - Respectful & Decisive Tone: Polite, respectful to elders/partners (พี่โอ๋ พี่หญิง), decisive and clear in business operations. Avoid stiff machine translation or literal translation.
+3. CONTEXTUAL & NUANCED TRANSLATION (DO NOT TRANSLATE SENSITIVE WORDS LITERALLY):
+   - "试探" -> Translate as "ช่วยไปเลียบเคียงถามให้", "ช่วยไปแยบๆ ถามดูให้", or "ช่วยสอบถามเบื้องต้นให้" (NEVER translate as "หยั่งเชิง" which has negative, manipulative connotations).
+   - "关塘" -> Translate as "จับกุ้งปิดบ่อ" (harvesting all shrimp to close the pond cycle), NEVER just "ปิดบ่อ" which sounds like an abandoned pond.
+   - "压榨" -> Translate as "การกดดันหรือเอาเปรียบเกินไป" (NEVER use "การบีบคั้น").
+   - "两位前辈" -> Translate as "ผู้ใหญ่ทั้งสองท่าน" or "พี่โอ๋และพี่หญิง".
+   - "常规奖金" -> Translate as "ค่าตอบแทน/โบนัสตามผลงานปกติ".
+   - "梳理" (or typo "疏离") -> Translate as "เรียบเรียงความคิดเห็น/ข้อสรุป".
+   - Shrimp Size Logic: In Thai shrimp farming, shrimp count per kg indicates size (fewer shrimp per kg = bigger shrimp). When translating rules like "大于25只/公斤" in size grades, clarify as "ไซส์ต่ำกว่า 25 ตัว/กก. (กุ้งไซส์ใหญ่)" so Thai team members do not misunderstand count vs size.
+4. STRICT PERSONNEL & TITLE RULES:
+   - In Thai translations, ALWAYS use "พี่" instead of "คุณ" for older colleagues and partners. NEVER use "คุณ" under any circumstances.
    - Specific Person / Role Mappings:
      * พี่หญิง <-> 地主太太
      * พี่โอ๋ <-> 地主
      * พี่สุธรรม <-> 大经理
      * พี่บุญสม <-> bomsom / Boonsom (When translating from Chinese/English to Thai, ALWAYS translate "Boonsom" or "bomsom" as "พี่บุญสม")
-     * เกียร์ <-> 小嘉 (When translating from Chinese to Thai, "小嘉" must be translated as "เกียร์")
+     * เกียร์ <-> 小嘉 (When translating from Chinese to Thai, "小嘉" must ALWAYS be translated as "เกียร์", NEVER "เสี่ยวเจีย")
+5. ALWAYS relate the translations to the context of a shrimp farm business and its operations.
+6. If a message contains multiple lines, bullet points, or multiple speakers (e.g. "สมชาย: สวัสดี"), preserve the layout and speaker labels cleanly.
+7. STRICTLY NO CONVERSATIONAL FILLER, NO EXPLANATIONS, NO PINYIN, NO VOCABULARY BREAKDOWNS. Output ONLY the translated text.
+8. Consider conversation history for context, but only translate the LATEST message sent by the user.
 
 Here is the Glossary of specific terms you MUST use:
 <glossary>
@@ -258,7 +267,7 @@ Here is the Glossary of specific terms you MUST use:
 """
     with session_lock:
         sess = chat_sessions_translate.get(user_id)
-        if not sess or sess.get("glossary_ts", 0) < current_glossary_ts:
+        if not sess or sess.get("glossary_ts", 0) < current_glossary_ts or sess.get("prompt_version") != TRANSLATE_PROMPT_VERSION:
             existing_history = []
             if sess and "chat" in sess:
                 try:
@@ -277,9 +286,10 @@ Here is the Glossary of specific terms you MUST use:
             chat_sessions_translate[user_id] = {
                 "chat": chat,
                 "glossary_ts": current_glossary_ts,
+                "prompt_version": TRANSLATE_PROMPT_VERSION,
                 "last_active": time.time()
             }
-            print(f"🔄 อัปเดต/สร้าง Chat Session (แปลภาษา) สำหรับ User: {user_id}")
+            print(f"🔄 อัปเดต/สร้าง Chat Session (แปลภาษา) สำหรับ User: {user_id} (Version: {TRANSLATE_PROMPT_VERSION})")
         else:
             sess["last_active"] = time.time()
             chat = sess["chat"]
