@@ -8,7 +8,6 @@ import io
 import json
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, abort
-import google.generativeai as genai
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError
 from linebot.models import MessageEvent, TextMessage, ImageMessage, FileMessage, TextSendMessage
@@ -44,6 +43,9 @@ sys.stderr = log_buffer
 CHANNEL_ACCESS_TOKEN = os.environ.get("CHANNEL_ACCESS_TOKEN", "").strip()
 CHANNEL_SECRET = os.environ.get("CHANNEL_SECRET", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite").strip()
+GEMINI_API_BASE_URL = os.environ.get("GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com").strip().rstrip("/")
 ALLOWED_USER_ID = os.environ.get("ALLOWED_USER_ID", "").strip()
 GAS_WEBAPP_URL = os.environ.get("GAS_WEBAPP_URL", "").strip()
 
@@ -63,9 +65,7 @@ else:
     line_bot_api = LineBotApi(CHANNEL_ACCESS_TOKEN or "dummy_channel_access_token")
     handler = WebhookHandler(CHANNEL_SECRET or "dummy_channel_secret")
 
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-else:
+if not GEMINI_API_KEY:
     print("⚠️ Warning: GEMINI_API_KEY is not set yet!")
 
 # ============================================================
@@ -197,7 +197,8 @@ def sync_remote_glossary():
     except Exception as e:
         print(f"⚠️ ซิงค์คลังคำศัพท์ล้มเหลว (ใช้คลังท้องถิ่นแทน): {e}")
 
-threading.Thread(target=sync_remote_glossary, daemon=True).start()
+if os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
+    threading.Thread(target=sync_remote_glossary, daemon=True).start()
 
 # ============================================================
 # 🧠 ความจำสนทนาและ Thread-Safe Session Management
@@ -222,9 +223,110 @@ def cleanup_old_sessions():
                 del chat_sessions_explain[user_id]
                 print(f"🧹 Evicted inactive explain session for user: {user_id}")
 
-TRANSLATE_PROMPT_VERSION = "2026.11.16.v2"
+TRANSLATE_PROMPT_VERSION = "2026.12.02.v1"
 
-def get_translate_chat(user_id: str):
+
+def call_gemini_generate(system_prompt: str, history: list, user_text: str) -> str:
+    """Call Gemini REST API with Connection: close so each retry rotates Render NAT IP."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not set")
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [*history, {"role": "user", "parts": [{"text": user_text}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 8192},
+    }
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+        "Connection": "close",
+    }
+    backoffs = [0.3, 0.6, 1.0, 1.5]
+    model_name = GEMINI_MODEL
+    last_error = "Unknown Gemini error"
+
+    for attempt in range(1, 6):
+        attempted_model = model_name
+        url = f"{GEMINI_API_BASE_URL}/v1beta/models/{attempted_model}:generateContent"
+        try:
+            res = requests.post(url, headers=headers, json=payload, timeout=20)
+            if res.status_code == 200:
+                data = res.json()
+                candidates = data.get("candidates") or []
+                if candidates:
+                    fr = str(candidates[0].get("finishReason", ""))
+                    if "MAX_TOKENS" in fr:
+                        print(f"⚠️ Warning: ข้อความถูกตัดจบเนื่องจากชนเพดาน Token! (finish_reason: {fr})")
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text_out = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                    if text_out:
+                        return text_out
+                last_error = f"Empty Gemini candidates ({attempted_model})"
+                retryable = True
+            else:
+                try:
+                    err_msg = res.json().get("error", {}).get("message", "") or res.text[:300]
+                except Exception:
+                    err_msg = res.text[:300]
+                last_error = f"{res.status_code} {err_msg}"
+                can_fallback = bool(GEMINI_FALLBACK_MODEL and attempted_model != GEMINI_FALLBACK_MODEL)
+                is_location_err = res.status_code == 400 and "user location is not supported" in err_msg.lower()
+                retryable = (
+                    is_location_err
+                    or res.status_code in (408, 429, 500, 502, 503, 504)
+                    or (res.status_code == 404 and can_fallback)
+                )
+                if can_fallback and (res.status_code == 404 or (attempt >= 3 and res.status_code in (429, 503))):
+                    model_name = GEMINI_FALLBACK_MODEL
+        except requests.RequestException as req_err:
+            last_error = str(req_err)
+            retryable = True
+
+        print(f"⚠️ Gemini attempt {attempt}/5 failed ({attempted_model}): {last_error}")
+        if attempt < 5 and retryable:
+            time.sleep(backoffs[attempt - 1])
+            continue
+        raise RuntimeError(last_error)
+
+    raise RuntimeError(last_error)
+
+
+def _get_or_update_session(store: dict, user_id: str, prompt: str, current_glossary_ts: float, prompt_version: str = None) -> tuple[str, list]:
+    with session_lock:
+        sess = store.get(user_id)
+        version_mismatch = prompt_version is not None and sess and sess.get("prompt_version") != prompt_version
+        if not sess or sess.get("glossary_ts", 0) < current_glossary_ts or version_mismatch:
+            existing_history = list(sess.get("history", [])) if sess else []
+            if len(existing_history) > MAX_HISTORY_TURNS:
+                existing_history = existing_history[-MAX_HISTORY_TURNS:]
+            store[user_id] = {
+                "system_prompt": prompt,
+                "history": existing_history,
+                "glossary_ts": current_glossary_ts,
+                "prompt_version": prompt_version,
+                "last_active": time.time(),
+            }
+            print(f"🔄 อัปเดต/สร้าง Chat Session สำหรับ User: {user_id}")
+        else:
+            sess["last_active"] = time.time()
+        current = store[user_id]
+        return current["system_prompt"], list(current["history"])
+
+
+def append_session_turn(store: dict, user_id: str, user_text: str, model_text: str):
+    with session_lock:
+        sess = store.get(user_id)
+        if not sess:
+            return
+        history = sess["history"]
+        history.append({"role": "user", "parts": [{"text": user_text}]})
+        history.append({"role": "model", "parts": [{"text": model_text}]})
+        if len(history) > MAX_HISTORY_TURNS:
+            sess["history"] = history[-MAX_HISTORY_TURNS:]
+        sess["last_active"] = time.time()
+
+
+def get_translate_session(user_id: str) -> tuple[str, list]:
     cleanup_old_sessions()
     glossary = get_glossary()
     current_glossary_ts = GLOSSARY_CACHE["timestamp"]
@@ -265,38 +367,10 @@ Here is the Glossary of specific terms you MUST use:
 {glossary}
 </glossary>
 """
-    with session_lock:
-        sess = chat_sessions_translate.get(user_id)
-        if not sess or sess.get("glossary_ts", 0) < current_glossary_ts or sess.get("prompt_version") != TRANSLATE_PROMPT_VERSION:
-            existing_history = []
-            if sess and "chat" in sess:
-                try:
-                    existing_history = sess["chat"].history
-                    if len(existing_history) > MAX_HISTORY_TURNS:
-                        existing_history = existing_history[-MAX_HISTORY_TURNS:]
-                except Exception:
-                    existing_history = []
-            
-            generation_config = {
-                "temperature": 0.2,
-                "max_output_tokens": 8192,
-            }
-            model = genai.GenerativeModel("gemini-2.5-flash", system_instruction=prompt, generation_config=generation_config)
-            chat = model.start_chat(history=existing_history)
-            chat_sessions_translate[user_id] = {
-                "chat": chat,
-                "glossary_ts": current_glossary_ts,
-                "prompt_version": TRANSLATE_PROMPT_VERSION,
-                "last_active": time.time()
-            }
-            print(f"🔄 อัปเดต/สร้าง Chat Session (แปลภาษา) สำหรับ User: {user_id} (Version: {TRANSLATE_PROMPT_VERSION})")
-        else:
-            sess["last_active"] = time.time()
-            chat = sess["chat"]
-            
-    return chat
+    return _get_or_update_session(chat_sessions_translate, user_id, prompt, current_glossary_ts, TRANSLATE_PROMPT_VERSION)
 
-def get_explain_chat(user_id: str):
+
+def get_explain_session(user_id: str) -> tuple[str, list]:
     cleanup_old_sessions()
     glossary = get_glossary()
     current_glossary_ts = GLOSSARY_CACHE["timestamp"]
@@ -317,35 +391,7 @@ Here is the Glossary of specific terms you can reference:
 {glossary}
 </glossary>
 """
-    with session_lock:
-        sess = chat_sessions_explain.get(user_id)
-        if not sess or sess.get("glossary_ts", 0) < current_glossary_ts:
-            existing_history = []
-            if sess and "chat" in sess:
-                try:
-                    existing_history = sess["chat"].history
-                    if len(existing_history) > MAX_HISTORY_TURNS:
-                        existing_history = existing_history[-MAX_HISTORY_TURNS:]
-                except Exception:
-                    existing_history = []
-
-            generation_config = {
-                "temperature": 0.2,
-                "max_output_tokens": 8192,
-            }
-            model = genai.GenerativeModel("gemini-2.5-flash", system_instruction=prompt, generation_config=generation_config)
-            chat = model.start_chat(history=existing_history)
-            chat_sessions_explain[user_id] = {
-                "chat": chat,
-                "glossary_ts": current_glossary_ts,
-                "last_active": time.time()
-            }
-            print(f"🔄 อัปเดต/สร้าง Chat Session (อธิบายศัพท์) สำหรับ User: {user_id}")
-        else:
-            sess["last_active"] = time.time()
-            chat = sess["chat"]
-
-    return chat
+    return _get_or_update_session(chat_sessions_explain, user_id, prompt, current_glossary_ts)
 
 # ============================================================
 # ระบบส่งข้อความกลับไปทาง LINE (พร้อม Error Handling)
@@ -497,34 +543,29 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
         is_explain_mode = True
         query_text = text_strip[1:].strip()
 
-    # ใช้ target_id (group_id หรือ room_id) เป็น session key เพื่อให้ทุกคนในกลุ่มแชร์บริบทการสนทนาร่วมกัน
     session_key = target or user_id
+    target_store = chat_sessions_explain if is_explain_mode else chat_sessions_translate
     try:
         if is_explain_mode:
-            chat = get_explain_chat(session_key)
+            system_prompt, history_snapshot = get_explain_session(session_key)
         else:
-            chat = get_translate_chat(session_key)
-            
-        response = chat.send_message(query_text)
-        try:
-            if response.candidates and response.candidates[0].finish_reason:
-                fr_name = getattr(response.candidates[0].finish_reason, 'name', str(response.candidates[0].finish_reason))
-                if "MAX_TOKENS" in fr_name:
-                    print(f"⚠️ Warning: ข้อความถูกตัดจบเนื่องจากชนเพดาน Token! (finish_reason: {fr_name})")
-        except Exception:
-            pass
-        translated_text = response.text.strip()
+            system_prompt, history_snapshot = get_translate_session(session_key)
+
+        translated_text = call_gemini_generate(system_prompt, history_snapshot, query_text)
+        append_session_turn(target_store, session_key, query_text, translated_text)
         delivered = reply_to_line(reply_token, translated_text, target_id=target)
         if delivered:
             print("✅ ประมวลผลและส่งข้อความผ่าน LINE สำเร็จ")
         else:
             print("⚠️ ประมวลผลสำเร็จ แต่ส่งข้อความผ่าน LINE ล้มเหลว")
             
-        # บันทึก Chat Log ลงคิวเพื่อนำไปสกัดความรู้ประจำวัน
         enqueue_chat_log(user_id, target, query_text, translated_text, mode="explain" if is_explain_mode else "translate")
     except Exception as e:
         print(f"❌ Error during Gemini processing: {e}")
-        reply_to_line(reply_token, f"❌ เกิดข้อผิดพลาดในการประมวลผล AI: {e}", target_id=target)
+        if "user location is not supported" in str(e).lower():
+            reply_to_line(reply_token, "⚠️ เครือข่ายเซิร์ฟเวอร์แปลภาษาขัดข้องชั่วคราว กรุณาส่งข้อความนี้อีกครั้งครับ", target_id=target)
+        else:
+            reply_to_line(reply_token, f"❌ เกิดข้อผิดพลาดในการประมวลผล AI: {e}", target_id=target)
 
 # ============================================================
 # 📝 ระบบสะสมและบันทึก Chat Log ลง Google Sheet (Async Batched Queue)
@@ -595,7 +636,8 @@ def chat_log_flusher_daemon():
             print(f"⚠️ Error in chat_log_flusher_daemon: {e}")
         time.sleep(CHAT_LOG_FLUSH_INTERVAL)
 
-threading.Thread(target=chat_log_flusher_daemon, daemon=True).start()
+if os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
+    threading.Thread(target=chat_log_flusher_daemon, daemon=True).start()
 
 # ============================================================
 # 📁 ระบบคิวและอัปโหลดไฟล์เข้า Google Drive (GAS WebApp With Retry)
@@ -789,6 +831,9 @@ def health():
 def debug_config():
     return {
         "PROMPT_VERSION": TRANSLATE_PROMPT_VERSION,
+        "GEMINI_MODEL": GEMINI_MODEL,
+        "GEMINI_FALLBACK_MODEL": GEMINI_FALLBACK_MODEL,
+        "HAS_CUSTOM_GEMINI_BASE_URL": GEMINI_API_BASE_URL != "https://generativelanguage.googleapis.com",
         "ALLOWED_USER_ID": ALLOWED_USER_ID,
         "GEAR_USER_ID": GEAR_USER_ID,
         "DRIVE_FOLDER_ID": DRIVE_FOLDER_ID,
@@ -857,7 +902,8 @@ def keep_alive_worker():
             print(f"⚠️ Keep-alive ping failed: {e}")
         time.sleep(8 * 60) # ping ทุก 8 นาที ก่อน Render จะหลับที่นาทีที่ 15
 
-threading.Thread(target=keep_alive_worker, daemon=True).start()
+if os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
+    threading.Thread(target=keep_alive_worker, daemon=True).start()
 
 if __name__ == "__main__":
     print("==================================================")
