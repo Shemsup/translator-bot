@@ -6,8 +6,11 @@ import requests
 import csv
 import io
 import json
+import hmac
+import re
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, abort
+from flask import Response
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError
 from linebot.models import MessageEvent, TextMessage, ImageMessage, FileMessage, TextSendMessage
@@ -26,10 +29,7 @@ class LiveLogBuffer:
         self.stream = stream
         self.buffer = deque(maxlen=150)
     def write(self, msg):
-        if msg.strip():
-            ts = time.strftime('%H:%M:%S')
-            self.buffer.append(f"[{ts}] {msg.strip()}")
-        self.stream.write(msg)
+        return self.stream.write(msg)
     def flush(self):
         self.stream.flush()
 
@@ -45,9 +45,15 @@ CHANNEL_SECRET = os.environ.get("CHANNEL_SECRET", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite").strip()
-GEMINI_API_BASE_URL = os.environ.get("GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com").strip().rstrip("/")
+GEMINI_API_PROVIDER = os.environ.get("GEMINI_API_PROVIDER", "ai_studio").strip().lower()
+GEMINI_API_BASE_URL_OVERRIDE = os.environ.get("GEMINI_API_BASE_URL", "").strip().rstrip("/")
+GEMINI_API_BASE_URL = GEMINI_API_BASE_URL_OVERRIDE or (
+    "https://aiplatform.googleapis.com" if GEMINI_API_PROVIDER == "vertex_express"
+    else "https://generativelanguage.googleapis.com"
+)
 ALLOWED_USER_ID = os.environ.get("ALLOWED_USER_ID", "").strip()
 GAS_WEBAPP_URL = os.environ.get("GAS_WEBAPP_URL", "").strip()
+ADMIN_LOG_TOKEN = os.environ.get("ADMIN_LOG_TOKEN", "").strip()
 
 # Google Drive Integration Configs
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
@@ -93,8 +99,8 @@ def get_drive_service():
             drive_service_cache = build("drive", "v3", credentials=creds)
             print("✅ Google Drive API Service Initialized")
             return drive_service_cache
-        except Exception as e:
-            print(f"❌ Failed to initialize Google Drive Service: {e}")
+        except Exception:
+            print("event=drive status=initialization_failed")
             return None
 
 # ============================================================
@@ -126,8 +132,8 @@ def load_local_glossary() -> str:
                     if line and not line.startswith("#") and not line.startswith("---") and not line.startswith("`") and "=" in line:
                         lines.append(line)
                 return "\n".join(lines)
-        except Exception as e:
-            print(f"⚠️ Error reading local glossary.md: {e}")
+        except Exception:
+            print("event=glossary status=local_read_failed")
     return ""
 
 GLOSSARY_CACHE = {
@@ -154,7 +160,7 @@ def add_glossary_term(thai_word: str, chinese_word: str):
         else:
             GLOSSARY_CACHE["text"] = entry
         GLOSSARY_CACHE["timestamp"] = time.time()
-    print(f"✅ เพิ่มคำศัพท์เข้าหน่วยความจำ: {entry}")
+    print("event=glossary status=term_added")
 
 def invalidate_glossary_cache():
     with glossary_lock:
@@ -193,9 +199,9 @@ def sync_remote_glossary():
                             unique_lines.append(clean_l)
                     GLOSSARY_CACHE["text"] = "\n".join(unique_lines)
                     GLOSSARY_CACHE["timestamp"] = time.time()
-                print(f"✅ ซิงค์คลังคำศัพท์จาก Google Sheets สำเร็จ ({len(lines)} รายการ)")
-    except Exception as e:
-        print(f"⚠️ ซิงค์คลังคำศัพท์ล้มเหลว (ใช้คลังท้องถิ่นแทน): {e}")
+                print(f"event=glossary status=synced count={len(lines)}")
+    except Exception:
+        print("event=glossary status=sync_failed fallback=local")
 
 if os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
     threading.Thread(target=sync_remote_glossary, daemon=True).start()
@@ -216,20 +222,23 @@ def cleanup_old_sessions():
             sess = chat_sessions_translate[user_id]
             if now - sess.get("last_active", 0) > SESSION_TTL_SECONDS:
                 del chat_sessions_translate[user_id]
-                print(f"🧹 Evicted inactive translate session for user: {user_id}")
+                print("event=session status=expired mode=translate")
         for user_id in list(chat_sessions_explain.keys()):
             sess = chat_sessions_explain[user_id]
             if now - sess.get("last_active", 0) > SESSION_TTL_SECONDS:
                 del chat_sessions_explain[user_id]
-                print(f"🧹 Evicted inactive explain session for user: {user_id}")
+                print("event=session status=expired mode=explain")
 
 TRANSLATE_PROMPT_VERSION = "2026.12.02.v1"
 
 
 def call_gemini_generate(system_prompt: str, history: list, user_text: str) -> str:
-    """Call Gemini REST API with Connection: close so each retry rotates Render NAT IP."""
+    """Call the configured Gemini API, retrying only transient failures."""
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not set")
+
+    if GEMINI_API_PROVIDER not in {"ai_studio", "vertex_express"}:
+        raise RuntimeError("GEMINI_API_PROVIDER must be ai_studio or vertex_express")
 
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -239,24 +248,26 @@ def call_gemini_generate(system_prompt: str, history: list, user_text: str) -> s
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
-        "Connection": "close",
     }
-    backoffs = [0.3, 0.6, 1.0, 1.5]
+    backoffs = [0.25, 0.5, 0.75]
     model_name = GEMINI_MODEL
     last_error = "Unknown Gemini error"
 
-    for attempt in range(1, 6):
+    for attempt in range(1, 5):
         attempted_model = model_name
-        url = f"{GEMINI_API_BASE_URL}/v1beta/models/{attempted_model}:generateContent"
+        if GEMINI_API_PROVIDER == "vertex_express":
+            url = f"{GEMINI_API_BASE_URL}/v1/publishers/google/models/{attempted_model}:generateContent"
+        else:
+            url = f"{GEMINI_API_BASE_URL}/v1beta/models/{attempted_model}:generateContent"
         try:
-            res = requests.post(url, headers=headers, json=payload, timeout=20)
+            res = requests.post(url, headers=headers, json=payload, timeout=(2, 8))
             if res.status_code == 200:
                 data = res.json()
                 candidates = data.get("candidates") or []
                 if candidates:
                     fr = str(candidates[0].get("finishReason", ""))
                     if "MAX_TOKENS" in fr:
-                        print(f"⚠️ Warning: ข้อความถูกตัดจบเนื่องจากชนเพดาน Token! (finish_reason: {fr})")
+                        print("event=gemini status=max_tokens")
                     parts = candidates[0].get("content", {}).get("parts", [])
                     text_out = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
                     if text_out:
@@ -270,10 +281,8 @@ def call_gemini_generate(system_prompt: str, history: list, user_text: str) -> s
                     err_msg = res.text[:300]
                 last_error = f"{res.status_code} {err_msg}"
                 can_fallback = bool(GEMINI_FALLBACK_MODEL and attempted_model != GEMINI_FALLBACK_MODEL)
-                is_location_err = res.status_code == 400 and "user location is not supported" in err_msg.lower()
                 retryable = (
-                    is_location_err
-                    or res.status_code in (408, 429, 500, 502, 503, 504)
+                    res.status_code in (408, 429, 500, 502, 503, 504)
                     or (res.status_code == 404 and can_fallback)
                 )
                 if can_fallback and (res.status_code == 404 or (attempt >= 3 and res.status_code in (429, 503))):
@@ -282,8 +291,9 @@ def call_gemini_generate(system_prompt: str, history: list, user_text: str) -> s
             last_error = str(req_err)
             retryable = True
 
-        print(f"⚠️ Gemini attempt {attempt}/5 failed ({attempted_model}): {last_error}")
-        if attempt < 5 and retryable:
+        category = f"http_{res.status_code}" if "res" in locals() else "network_or_response"
+        print(f"event=gemini status=attempt_failed attempt={attempt}/4 category={category}")
+        if attempt < 4 and retryable:
             time.sleep(backoffs[attempt - 1])
             continue
         raise RuntimeError(last_error)
@@ -306,7 +316,7 @@ def _get_or_update_session(store: dict, user_id: str, prompt: str, current_gloss
                 "prompt_version": prompt_version,
                 "last_active": time.time(),
             }
-            print(f"🔄 อัปเดต/สร้าง Chat Session สำหรับ User: {user_id}")
+            print("event=session status=ready")
         else:
             sess["last_active"] = time.time()
         current = store[user_id]
@@ -416,15 +426,15 @@ def reply_to_line(reply_token: str, text: str, target_id: str = None, user_id: s
         print("✅ ตอบกลับผ่าน LINE reply_token สำเร็จ")
         return True
     except Exception as e:
-        print(f"❌ Fail to reply to LINE via reply_token: {e}")
+        print("event=line_reply status=failed method=reply")
         if target:
             try:
-                print(f"🔄 กำลังลองส่งข้อความผ่าน push_message ไปยัง Target: {target}...")
+                print("event=line_reply status=attempt method=push")
                 line_bot_api.push_message(target, messages)
                 print("✅ ส่งผ่าน push_message สำเร็จ!")
                 return True
             except Exception as push_err:
-                print(f"❌ Fail to push to LINE: {push_err}")
+                print("event=line_reply status=failed method=push")
     return False
 
 # ============================================================
@@ -442,8 +452,8 @@ def clean_mentions(event_message) -> str:
                 start = mentee.index
                 end = start + mentee.length
                 text = text[:start] + text[end:]
-        except Exception as e:
-            print(f"⚠️ Error cleaning LINE mention metadata: {e}")
+        except Exception:
+            print("event=message status=mention_cleanup_failed")
             
     text = re.sub(r'(?:^|\s)@[^\s]+', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
@@ -455,7 +465,7 @@ def clean_mentions(event_message) -> str:
 def process_text_message(reply_token: str, user_id: str, text: str, target_id: str = None):
     target = target_id or user_id
     if not is_user_allowed(user_id, target_id):
-        print(f"❌ Blocked message from unauthorized User ID: {user_id} (Target: {target_id})")
+        print("event=message status=blocked reason=unauthorized")
         return
 
     text_strip = text.strip()
@@ -466,7 +476,7 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
         with session_lock:
             chat_sessions_translate.pop(session_key, None)
             chat_sessions_explain.pop(session_key, None)
-        print(f"🧹 รีเซ็ตความจำสำหรับ Session: {session_key}")
+        print("event=session status=reset")
         reply_to_line(reply_token, "🔄 รีเซ็ตความจำเรียบร้อยแล้วครับ เริ่มนับหนึ่งใหม่!", target_id=target)
         return
 
@@ -491,9 +501,11 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
                         reply_lines.append(f"{idx}. {item['thai']} = {item['chinese']}")
                     reply_to_line(reply_token, "\n".join(reply_lines), target_id=target)
             else:
-                reply_to_line(reply_token, f"❌ ดึงข้อมูลจาก Sheets ล้มเหลว: {res_data.get('message')}", target_id=target)
-        except Exception as e:
-            reply_to_line(reply_token, f"❌ เกิดข้อผิดพลาดในการเชื่อมต่อ Google Sheets: {e}", target_id=target)
+                print("event=sheets status=list_failed")
+                reply_to_line(reply_token, "❌ ดึงคลังคำศัพท์ไม่สำเร็จ กรุณาลองใหม่ครับ", target_id=target)
+        except Exception:
+            print("event=sheets status=list_failed")
+            reply_to_line(reply_token, "❌ ดึงคลังคำศัพท์ไม่สำเร็จ กรุณาลองใหม่ครับ", target_id=target)
         return
 
     # 3. ✍️ โหมดบันทึกคำศัพท์ (+)
@@ -531,9 +543,11 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
             if res_data.get("status") == "success":
                 reply_to_line(reply_token, f"✍️ บันทึก \"{thai_word} = {chinese_word}\" ลง Google Sheets เรียบร้อยแล้วครับ!", target_id=target)
             else:
-                reply_to_line(reply_token, f"✍️ บันทึกในบอทแล้ว แต่บันทึกลง Sheets ไม่สำเร็จ: {res_data.get('message')}", target_id=target)
-        except Exception as e:
-            reply_to_line(reply_token, f"✍️ บันทึกในบอทแล้ว แต่ส่งไป Sheets ล้มเหลว: {e}", target_id=target)
+                print("event=sheets status=glossary_add_failed")
+                reply_to_line(reply_token, "✍️ บันทึกในบอทแล้ว แต่บันทึกลง Sheets ไม่สำเร็จครับ", target_id=target)
+        except Exception:
+            print("event=sheets status=glossary_add_failed")
+            reply_to_line(reply_token, "✍️ บันทึกในบอทแล้ว แต่บันทึกลง Sheets ไม่สำเร็จครับ", target_id=target)
         return
 
     # 4. 💬 โหมดขอคำอธิบาย (?) หรือแชทปกติ
@@ -561,11 +575,11 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
             
         enqueue_chat_log(user_id, target, query_text, translated_text, mode="explain" if is_explain_mode else "translate")
     except Exception as e:
-        print(f"❌ Error during Gemini processing: {e}")
+        print("event=message status=provider_error")
         if "user location is not supported" in str(e).lower():
-            reply_to_line(reply_token, "⚠️ เครือข่ายเซิร์ฟเวอร์แปลภาษาขัดข้องชั่วคราว กรุณาส่งข้อความนี้อีกครั้งครับ", target_id=target)
+            reply_to_line(reply_token, "⚠️ ผู้ให้บริการ AI ปฏิเสธคำขอจากพื้นที่ให้บริการนี้ กรุณาแจ้งผู้ดูแลระบบครับ", target_id=target)
         else:
-            reply_to_line(reply_token, f"❌ เกิดข้อผิดพลาดในการประมวลผล AI: {e}", target_id=target)
+            reply_to_line(reply_token, "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ", target_id=target)
 
 # ============================================================
 # 📝 ระบบสะสมและบันทึก Chat Log ลง Google Sheet (Async Batched Queue)
@@ -590,7 +604,7 @@ def enqueue_chat_log(user_id: str, target_id: str, raw_text: str, translated_tex
     with chat_log_lock:
         chat_log_queue.append(entry)
         q_len = len(chat_log_queue)
-    print(f"📝 บันทึก Chat Log เข้าคิว (สะสม: {q_len} รายการ)")
+    print(f"event=sheets status=chat_log_queued count={q_len}")
     if q_len >= CHAT_LOG_BATCH_SIZE:
         threading.Thread(target=flush_chat_logs, daemon=True).start()
 
@@ -614,11 +628,11 @@ def flush_chat_logs():
         res.raise_for_status()
         res_data = res.json()
         if res_data.get("status") == "success":
-            print(f"✅ บันทึก Chat Log {len(entries_to_flush)} รายการลง Google Sheet สำเร็จ!")
+            print(f"event=sheets status=chat_log_saved count={len(entries_to_flush)}")
         else:
-            print(f"⚠️ GAS log_chat warning: {res_data.get('message')}")
-    except Exception as e:
-        print(f"⚠️ ส่ง Chat Log ไปยัง GAS ล้มเหลว (เก็บกลับเข้าคิว): {e}")
+            print("event=sheets status=chat_log_rejected")
+    except Exception:
+        print("event=sheets status=chat_log_failed")
         with chat_log_lock:
             for item in reversed(entries_to_flush):
                 chat_log_queue.appendleft(item)
@@ -632,8 +646,8 @@ def chat_log_flusher_daemon():
                 has_items = len(chat_log_queue) > 0
             if has_items:
                 flush_chat_logs()
-        except Exception as e:
-            print(f"⚠️ Error in chat_log_flusher_daemon: {e}")
+        except Exception:
+            print("event=sheets status=chat_log_worker_error")
         time.sleep(CHAT_LOG_FLUSH_INTERVAL)
 
 if os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
@@ -674,14 +688,14 @@ def upload_to_gas_with_retry(filename: str, file_bytes: bytes, max_retries: int 
                 else:
                     err_msg = data.get("message", "GAS returned failure")
                     last_error = Exception(f"GAS API Error: {err_msg}")
-                    print(f"⚠️ GAS attempt {attempt}/{max_retries} error for {filename}: {err_msg}")
+                    print(f"event=gas_upload status=attempt_failed attempt={attempt}/{max_retries}")
             except Exception as e:
                 last_error = e
-                print(f"⚠️ GAS attempt {attempt}/{max_retries} failed for {filename}: {e}")
+                print(f"event=gas_upload status=attempt_failed attempt={attempt}/{max_retries}")
 
             if attempt < max_retries:
                 sleep_time = 2 * attempt
-                print(f"⏳ รอรอบถัดไป {sleep_time} วินาทีก่อนลองใหม่ ({filename})...")
+                print(f"event=gas_upload status=retry_wait attempt={attempt}/{max_retries}")
                 time.sleep(sleep_time)
 
         raise last_error
@@ -695,7 +709,7 @@ active_image_batches = {}
 def enqueue_image_message(reply_token: str, user_id: str, message_id: str, target_id: str):
     target = target_id or user_id
     if not is_user_allowed(user_id, target_id):
-        print(f"❌ Blocked image from unauthorized User ID: {user_id}")
+        print("event=image status=blocked reason=unauthorized")
         return
 
     with image_batch_lock:
@@ -731,7 +745,7 @@ def process_image_batch(target_id: str):
 
     items = batch["items"]
     total_count = len(items)
-    print(f"📦 เริ่มประมวลผลชุดรูปภาพ {total_count} รูป สำหรับ Target: {target_id}...")
+    print(f"event=image_batch status=processing count={total_count}")
 
     # ใช้ reply_token ล่าสุดในชุด
     latest_reply_token = items[-1]["reply_token"]
@@ -756,10 +770,10 @@ def process_image_batch(target_id: str):
 
             # 3. อัปโหลดเข้า Google Drive ผ่าน GAS WebApp แบบมีคิวและ Retry
             res_data = upload_to_gas_with_retry(filename, image_bytes)
-            print(f"✅ ({idx}/{total_count}) อัปโหลด {filename} ผ่าน GAS WebApp สำเร็จ! (File ID: {res_data.get('id')})")
+            print(f"event=image status=uploaded index={idx}/{total_count}")
             success_count += 1
-        except Exception as e:
-            print(f"❌ ({idx}/{total_count}) อัปโหลดรูป {msg_id} ล้มเหลว: {e}")
+        except Exception:
+            print(f"event=image status=upload_failed index={idx}/{total_count}")
             failed_items.append(msg_id)
 
     # 4. ส่งข้อความสรุปผลกลับไปยัง LINE เพียง 1 ข้อความ (ไม่รกแชท และประหยัดโควตา Push Message)
@@ -781,10 +795,10 @@ def process_image_batch(target_id: str):
 # ============================================================
 def process_file_message(reply_token: str, user_id: str, message_id: str, original_filename: str, target_id: str = None):
     target = target_id or user_id
-    print(f"📄 ได้รับไฟล์เอกสารจาก LINE: {original_filename} (User ID: {user_id}, Target: {target})")
+    print("event=file status=processing")
 
     if not is_user_allowed(user_id, target_id):
-        print(f"❌ Blocked file from unauthorized User ID: {user_id}")
+        print("event=file status=blocked reason=unauthorized")
         return
 
     if not DRIVE_FOLDER_ID:
@@ -800,11 +814,11 @@ def process_file_message(reply_token: str, user_id: str, message_id: str, origin
 
         safe_filename = original_filename or f"{message_id}.pdf"
         res_data = upload_to_gas_with_retry(safe_filename, file_bytes)
-        print(f"✅ อัปโหลดไฟล์เอกสาร {safe_filename} ผ่าน GAS WebApp สำเร็จ! (File ID: {res_data.get('id')})")
+        print("event=file status=uploaded")
         reply_to_line(reply_token, f"ได้รับเอกสาร \"{safe_filename}\" บันทึกเข้าระบบฟาร์มกุ้งเรียบร้อยครับ 📁", target_id=target)
-    except Exception as e:
-        print(f"❌ เกิดข้อผิดพลาดในการอัปโหลดไฟล์: {e}")
-        reply_to_line(reply_token, f"❌ เกิดข้อผิดพลาดในการบันทึกเอกสาร: {e}", target_id=target)
+    except Exception:
+        print("event=file status=upload_failed")
+        reply_to_line(reply_token, "❌ บันทึกเอกสารไม่สำเร็จ กรุณาลองใหม่ครับ", target_id=target)
 
 # ============================================================
 # Webhook Route & Health Check
@@ -823,27 +837,46 @@ def callback():
 
 @app.route("/health", methods=["GET"])
 def health():
-    ip = request.headers.get("X-Forwarded-For", request.remote_addr)
-    print(f"💓 Health Ping received from {ip}")
     return f"OK ({TRANSLATE_PROMPT_VERSION})", 200
+
+def require_admin_token():
+    supplied = request.headers.get("X-Admin-Token", "")
+    if not ADMIN_LOG_TOKEN or not hmac.compare_digest(supplied, ADMIN_LOG_TOKEN):
+        abort(404)
+
 
 @app.route("/debug-config", methods=["GET"])
 def debug_config():
+    require_admin_token()
     return {
         "PROMPT_VERSION": TRANSLATE_PROMPT_VERSION,
+        "GEMINI_API_PROVIDER": GEMINI_API_PROVIDER,
         "GEMINI_MODEL": GEMINI_MODEL,
         "GEMINI_FALLBACK_MODEL": GEMINI_FALLBACK_MODEL,
-        "HAS_CUSTOM_GEMINI_BASE_URL": GEMINI_API_BASE_URL != "https://generativelanguage.googleapis.com",
-        "ALLOWED_USER_ID": ALLOWED_USER_ID,
-        "GEAR_USER_ID": GEAR_USER_ID,
-        "DRIVE_FOLDER_ID": DRIVE_FOLDER_ID,
-        "HAS_GAS": bool(GAS_WEBAPP_URL),
-        "HAS_SERVICE_ACCOUNT": bool(GOOGLE_SERVICE_ACCOUNT_JSON)
+        "HAS_CUSTOM_GEMINI_BASE_URL": bool(GEMINI_API_BASE_URL_OVERRIDE),
     }, 200
 
 @app.route("/logs", methods=["GET"])
 def get_logs():
-    return "<pre style='font-family:monospace; background:#111; color:#0f0; padding:15px; border-radius:8px; line-height:1.4;'>" + "\n".join(list(log_buffer.buffer)) + "</pre>", 200
+    require_admin_token()
+    lines = [line for line in log_buffer.buffer if "ข้อความที่ทำความสะอาดแล้ว:" not in line]
+    sanitized = re.sub(r"\b(?:U|C|R)[0-9A-Za-z_-]{6,}\b", "[redacted]", "\n".join(lines))
+    return Response(sanitized, mimetype="text/plain")
+
+
+@app.route("/diag-gemini", methods=["GET"])
+def diag_gemini():
+    require_admin_token()
+    started = time.monotonic()
+    try:
+        call_gemini_generate(
+            "Translate the supplied test phrase into Simplified Chinese. Return only the translation.",
+            [],
+            "TEST PHRASE: shrimp pond water quality is stable.",
+        )
+        return {"ok": True, "elapsed_ms": round((time.monotonic() - started) * 1000)}, 200
+    except Exception:
+        return {"ok": False, "error": "Gemini diagnostic failed"}, 502
 
 # ============================================================
 # LINE Event Listeners
@@ -856,8 +889,7 @@ def handle_text_message(event):
     
     text = clean_mentions(event.message)
     
-    print(f"📩 ได้รับข้อความจาก User ID: {user_id} (Target: {target_id})")
-    print(f"🧹 ข้อความที่ทำความสะอาดแล้ว: {text}")
+    print("event=webhook status=received type=text")
     
     if not text:
         print("ℹ️ ข้อความว่างเปล่าหลังเคลียร์ @mention จึงข้ามการแปล")
@@ -873,7 +905,7 @@ def handle_image_message(event):
     message_id = event.message.id
     reply_token = event.reply_token
     
-    print(f"📸 ได้รับข้อความภาพ ID: {message_id} จาก User: {user_id} (Target: {target_id})")
+    print("event=webhook status=received type=image")
     enqueue_image_message(reply_token, user_id, message_id, target_id)
 
 @handler.add(MessageEvent, message=FileMessage)
@@ -884,7 +916,7 @@ def handle_file_message(event):
     original_filename = getattr(event.message, 'file_name', f"{message_id}.pdf")
     reply_token = event.reply_token
 
-    print(f"📄 ได้รับไฟล์เอกสาร {original_filename} จาก User: {user_id} (Target: {target_id})")
+    print("event=webhook status=received type=file")
     thread = threading.Thread(target=process_file_message, args=(reply_token, user_id, message_id, original_filename, target_id))
     thread.start()
 
@@ -897,9 +929,9 @@ def keep_alive_worker():
     while True:
         try:
             r = requests.get("https://translator-bot-le71.onrender.com/health", timeout=15)
-            print(f"💓 Keep-alive ping สำเร็จ (Status: {r.status_code})")
-        except Exception as e:
-            print(f"⚠️ Keep-alive ping failed: {e}")
+            print(f"event=keep_alive status=ok http={r.status_code}")
+        except Exception:
+            print("event=keep_alive status=failed")
         time.sleep(8 * 60) # ping ทุก 8 นาที ก่อน Render จะหลับที่นาทีที่ 15
 
 if os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
