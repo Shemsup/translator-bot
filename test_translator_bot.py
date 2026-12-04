@@ -1288,6 +1288,10 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                 ("准备三点五公斤。", "เตรียม 3.5 กิโลกรัม"),
                 ("เตรียมสองจุดห้ากิโลกรัม", "准备2.5公斤。"),
                 ("ลบ 5 องศา", "零下5度。"),
+                ("准备3点五公斤。", "เตรียม 3.5 กิโลกรัม"),
+                ("เตรียมสองจุด5กิโลกรัม", "准备2.5公斤。"),
+                ("温度零下约5度。", "อุณหภูมิประมาณ -5 องศา"),
+                ("อุณหภูมิลบประมาณห้าองศา", "温度约为零下5度。"),
                 ("准备三点五公斤，另备250克。", "เตรียม 3.5 กิโลกรัม และเตรียมอีกสองร้อยห้าสิบกรัม"),
                 ("เตรียม 3.5 กิโลกรัม และเตรียมอีกสองร้อยห้าสิบกรัม", "准备三点五公斤，另备250克。")):
             self.assertTrue(translator_bot._hy_mt3_translation_checks(source, translation))
@@ -1313,6 +1317,12 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertFalse(translator_bot._hy_mt3_translation_checks(
             "准备三点五公斤，另备250克。", "เตรียม 3.8 กิโลกรัม และเตรียมอีกสองร้อยห้าสิบกรัม",
         ))
+
+    def test_normalizes_mixed_decimal_digits_before_review(self):
+        normalize = translator_bot._hy_mt3_normalize_written_quantities
+        self.assertEqual(normalize("准备3点五公斤。", "chinese"), "准备3.5公斤。")
+        self.assertEqual(normalize("เตรียมสองจุด5กิโลกรัม", "thai"), "เตรียม2.5กิโลกรัม")
+        self.assertFalse(translator_bot._hy_mt3_translation_checks("准备3点五公斤。", "เตรียม 3.8 กิโลกรัม"))
 
     def test_reviewer_number_normalization_does_not_rewrite_a_compound_suffix(self):
         text = "เตรียมหนึ่งพันสองร้อยห้าสิบกรัม"
