@@ -822,7 +822,6 @@ def clean_mentions(event_message) -> str:
     if not text:
         return ""
         
-    structured_mentions_removed = False
     if hasattr(event_message, 'mention') and event_message.mention:
         try:
             mentees = sorted(event_message.mention.mentees, key=lambda m: m.index, reverse=True)
@@ -833,7 +832,6 @@ def clean_mentions(event_message) -> str:
                     end = start + 2 * mentee.length
                     encoded = encoded[:start] + " ".encode("utf-16-le") + encoded[end:]
                 text = encoded.decode("utf-16-le")
-                structured_mentions_removed = bool(mentees)
             else:
                 for mentee in mentees:
                     start = mentee.index
@@ -844,8 +842,7 @@ def clean_mentions(event_message) -> str:
             
     if TRANSLATION_PROVIDER == "hy_mt3_local":
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        if not structured_mentions_removed:
-            lines = [re.sub(r"(?:^|\s)@[^\s]+", " ", line) for line in lines]
+        lines = [re.sub(r"(?:^|\s)@[^\s]+", " ", line) for line in lines]
         cleaned = "\n".join(" ".join(line.split()) for line in lines).strip()
         try:
             target, _ = _hy_mt3_detect_target(cleaned)
@@ -854,8 +851,7 @@ def clean_mentions(event_message) -> str:
         if target == "Thai":
             return cleaned
 
-    if not structured_mentions_removed:
-        text = re.sub(r'(?:^|\s)@[^\s]+', ' ', text)
+    text = re.sub(r'(?:^|\s)@[^\s]+', ' ', text)
     return re.sub(r'\s+', ' ', text).strip()
 
 # ============================================================
