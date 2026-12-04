@@ -982,7 +982,7 @@ class TranslatorBotTest(unittest.TestCase):
         source = first + "\n\n检查完再告诉我。"
         advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
         for failure_time, raises, push_expected, model_calls in (
-                (65, True, True, 3), (85, False, True, 2), (90, False, False, 2)):
+                (65, True, False, 3), (84, False, True, 2), (85, False, True, 2), (90, False, False, 2)):
             with self.subTest(failure_time=failure_time):
                 clock = Mock(return_value=0)
                 sender, push = Mock(), Mock()
@@ -1015,11 +1015,31 @@ class TranslatorBotTest(unittest.TestCase):
                 log.assert_not_called()
                 self.assertEqual(translator_bot.chat_sessions_translate[SYNTHETIC_GROUP]["history"], [])
 
+    def test_delayed_split_preserves_provider_failure_and_checks_time_before_first_part(self):
+        text = "请核对每项产品信息。" * 7 + "\n\n检查完再告诉我。"
+        limit = translator_bot.HyMT3TextLimitError("fixture limit")
+        provider = RuntimeError("fixture provider failure")
+        with patch.object(translator_bot.time, "monotonic", return_value=50), \
+             patch.object(translator_bot, "call_hy_mt3_generate", side_effect=[limit]) as model:
+            with self.assertRaisesRegex(translator_bot.HyMT3TextLimitError, "Insufficient time"):
+                translator_bot._translate_delayed_hy_mt3("", [], text, 90)
+            model.assert_called_once()
+        with patch.object(translator_bot.time, "monotonic", return_value=2), \
+             patch.object(translator_bot, "call_hy_mt3_generate", side_effect=[limit, "ส่วนแรก", provider]):
+            with self.assertRaises(RuntimeError) as caught:
+                translator_bot._translate_delayed_hy_mt3("", [], text, 90)
+        self.assertIs(caught.exception, provider)
+
     def test_delayed_split_preserves_sentences_and_skips_unsafe_boundaries(self):
         split = translator_bot._hy_mt3_split_chinese_message
         self.assertEqual(split("检查商品（确认型号！编号 No. 3）。然后回复。"),
                          ("检查商品（确认型号！编号 No. 3）。", "然后回复。"))
         self.assertIsNone(split("通过的话买家支付。\n不通过的话厂家支付。"))
+        for tied_pair in ("通过，买家付款。\n\n否则供应商付款。",
+                          "若验收通过，买家付款。\n\n若验收不通过，供应商付款。",
+                          "如果验收通过，买家付款。\n\n如果验收不通过，供应商付款。"):
+            with self.subTest(tied_pair=tied_pair):
+                self.assertIsNone(split(tied_pair))
         self.assertIsNone(split("请检查（编号。\n不要修改。"))
         for text, failure in (("พรุ่งนี้ตรวจบ่อ แล้วบอกผม", translator_bot.HyMT3TextLimitError("limit")),
                               ("先检查样品。再回复。", RuntimeError("unavailable")),

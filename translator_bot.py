@@ -66,6 +66,7 @@ DELAYED_NOTICE_SECONDS = 40
 DELAYED_REPLY_CUTOFF = 55
 DELAYED_JOB_SECONDS = 90
 DELAYED_SPLIT_SEND_RESERVE = 5
+DELAYED_SPLIT_MIN_SECONDS_PER_PART = 18
 DELAYED_EVENT_TTL = 120
 DELAYED_EVENT_LIMIT = 128
 delayed_events = {}
@@ -700,7 +701,10 @@ def _hy_mt3_split_chinese_message(text: str):
                 continue
         except RuntimeError:
             continue
-        if all(_hy_mt3_chinese_condition_polarities(part) for part in parts):
+        left, right = parts
+        if re.match(r"(?:否则|反之|不然|若不|上述|如上|前者|后者|该条件|(?:在)?这种情况)", right):
+            continue
+        if all(re.search(r"通过|合格", part) for part in (left, right)):
             continue
         return parts
     return None
@@ -717,15 +721,13 @@ def _translate_delayed_hy_mt3(system_prompt, history, text, deadline):
         if not parts or time.monotonic() >= split_deadline:
             raise
         translations = []
-        try:
-            for part in parts:
-                if time.monotonic() >= split_deadline:
-                    raise HyMT3TextLimitError("Local Hy-MT3 split deadline expired")
-                translations.append(call_hy_mt3_generate(system_prompt, [], part, deadline=split_deadline))
-                if time.monotonic() >= split_deadline:
-                    raise HyMT3TextLimitError("Local Hy-MT3 split deadline expired")
-        except RuntimeError:
-            raise HyMT3TextLimitError("Local Hy-MT3 could not translate all sections") from None
+        for index, part in enumerate(parts):
+            pending = len(parts) - index
+            if split_deadline - time.monotonic() < pending * DELAYED_SPLIT_MIN_SECONDS_PER_PART:
+                raise HyMT3TextLimitError("Insufficient time to translate all sections")
+            translations.append(call_hy_mt3_generate(system_prompt, [], part, deadline=split_deadline))
+            if time.monotonic() >= split_deadline:
+                raise HyMT3TextLimitError("Local Hy-MT3 split deadline expired")
         return "\n".join(translations)
 
 
