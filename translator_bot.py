@@ -771,15 +771,20 @@ def _hy_mt3_confident_numbers(text, language):
     half_suffix = (r"\s*(?:公斤|千克|克|袋|元|度|只|个|分钟|小时)\s*半" if language == "chinese"
                    else r"\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง)\s*ครึ่ง")
 
-    def with_unit_half(value, end):
+    def with_sign_and_unit_half(value, start, end):
+        before = text[:start].rstrip()
+        if language == "chinese" and before.endswith(("零下", "负", "負")):
+            value = -abs(value)
+        elif language == "thai" and before.endswith("ลบ") and re.match(r"\s*(?:องศา|°)", text[end:]):
+            value = -abs(value)
         if re.match(half_suffix, text[end:]):
             return value + Decimal("-0.5" if value < 0 else "0.5")
         return value
 
     numbers = Counter()
-    for match in re.finditer(r"(?:(?<![A-Za-z0-9])[-−])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text):
+    for match in re.finditer(r"(?:(?<![A-Za-z\d])[-−])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text):
         value = Decimal(match[0].replace(",", "").replace("−", "-"))
-        numbers[with_unit_half(value, match.end())] += 1
+        numbers[with_sign_and_unit_half(value, match.start(), match.end())] += 1
     if language == "chinese":
         digit = "".join(_CHINESE_DIGITS)
         pattern = rf"(?<![{digit}十百千万億亿点])([{digit}]?十[{digit}]?|[{digit}])(?=\s*(?:号|袋|公斤|千克|克|元|点|度|只|个|分钟|小时))"
@@ -790,7 +795,7 @@ def _hy_mt3_confident_numbers(text, language):
                 number = 10 * _CHINESE_DIGITS.get(tens, 1) + _CHINESE_DIGITS.get(ones, 0)
             else:
                 number = _CHINESE_DIGITS[value]
-            numbers[with_unit_half(number, match.end())] += 1
+            numbers[with_sign_and_unit_half(number, match.start(), match.end())] += 1
     else:
         pattern = rf"(?:บ่อ(?:ที่|หมายเลข)?|หมายเลข)\s*({_THAI_NUMBER_PATTERN})|({_THAI_NUMBER_PATTERN})(?=\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง))"
         for match in re.finditer(pattern, text):
@@ -804,7 +809,7 @@ def _hy_mt3_confident_numbers(text, language):
                 number = 10 * tens + ones
             else:
                 number = _THAI_DIGITS[value]
-            numbers[with_unit_half(number, match.end()) if match[2] else number] += 1
+            numbers[with_sign_and_unit_half(number, match.start(), match.end()) if match[2] else number] += 1
     return numbers
 
 
