@@ -1159,6 +1159,10 @@ class TranslatorBotTest(unittest.TestCase):
             ("เหลือสองถุง ถุงละยี่สิบกิโลกรัม", "还有2袋，每袋20公斤。"),
             ("费用三十元。", "ค่าใช้จ่าย 30 หยวน"),
             ("金额10,000元。", "ยอด ๑๐,๐๐๐ หยวน"),
+            ("准备一公斤半。", "เตรียม 1.5 กิโลกรัม"),
+            ("เหลือสองถุงครึ่ง", "还有2.5袋。"),
+            ("还有2袋半。", "เหลือ 2.5 ถุง"),
+            ("温度-5度。", "อุณหภูมิ −5 องศา"),
         ]
         for source, translation in fixtures:
             with self.subTest(source=source, translation=translation):
@@ -1166,7 +1170,9 @@ class TranslatorBotTest(unittest.TestCase):
         for source, translation in (("费用30元。", "ค่าใช้จ่าย 60 หยวน"),
                                     ("费用三十元。", "ค่าใช้จ่าย 60 หยวน"),
                                     ("ใช้สองถุง", "使用6袋。"),
-                                    ("金额10000元。", "ยอด 10,500 หยวน")):
+                                    ("金额10000元。", "ยอด 10,500 หยวน"),
+                                    ("温度-5度。", "อุณหภูมิ 5 องศา"),
+                                    ("还有两袋半。", "เหลือ 2 ถุง")):
             self.assertFalse(translator_bot._hy_mt3_translation_checks(source, translation))
 
     def test_verified_uncertain_number_representation_goes_to_semantic_verifier(self):
