@@ -72,6 +72,8 @@ delayed_events_lock = threading.Lock()
 delayed_translation_slots = threading.BoundedSemaphore(4)
 HY_MT3_CONTEXT_TOKENS = 2048
 HY_MT3_MAX_OUTPUT_TOKENS = 256
+HY_MT3_LONG_CHINESE_OUTPUT_TOKENS = 384
+HY_MT3_LONG_CHINESE_MIN_HAN = 64
 HY_MT3_CONTEXT_RESERVE_TOKENS = 64
 ALLOWED_USER_ID = os.environ.get("ALLOWED_USER_ID", "").strip()
 GAS_WEBAPP_URL = os.environ.get("GAS_WEBAPP_URL", "").strip()
@@ -541,6 +543,10 @@ def _hy_mt3_thai_layout(source: str, translation: str) -> str:
     return translation
 
 
+class HyMT3TextLimitError(RuntimeError):
+    pass
+
+
 def _hy_mt3_timeout(read_seconds, deadline):
     if deadline is None:
         return (2, read_seconds)
@@ -553,6 +559,7 @@ def _hy_mt3_timeout(read_seconds, deadline):
 def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate", *, deadline=None) -> str:
     model_text = user_text
     confirmation = None
+    output_limit = HY_MT3_MAX_OUTPUT_TOKENS
     if mode == "translate" and _hy_mt3_detect_target(user_text)[1] == "chinese":
         confirmation = re.fullmatch(
             r"(?P<body>我(?:大概)?明白了(?=[。，、,\s])[\s\S]*?)"
@@ -566,6 +573,9 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                 r"(^|[。！？\n][ \t]*)能否理解为[，,]?", r"\1我想确认一下：",
                 user_text,
             )
+        if deadline is not None and len(re.findall(r"[㐀-鿿豈-﫿𠀀-𲎯]", user_text)) >= HY_MT3_LONG_CHINESE_MIN_HAN:
+            output_limit = HY_MT3_LONG_CHINESE_OUTPUT_TOKENS
+            model_text = re.sub(r"\n(?:[ \t]*\n)+", "\n", model_text)
 
     endpoint = _hy_mt3_local_endpoint()
     token = load_hy_mt3_api_key()
@@ -598,12 +608,12 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
             if not isinstance(input_tokens, int) or input_tokens < 0:
                 print("event=local_model status=failed category=token_count")
                 raise RuntimeError("Local Hy-MT3 context check failed")
-            token_budget = HY_MT3_CONTEXT_TOKENS - HY_MT3_MAX_OUTPUT_TOKENS - HY_MT3_CONTEXT_RESERVE_TOKENS
+            token_budget = HY_MT3_CONTEXT_TOKENS - output_limit - HY_MT3_CONTEXT_RESERVE_TOKENS
             if input_tokens <= token_budget:
                 break
         else:
             print("event=local_model status=failed category=context_limit")
-            raise RuntimeError("Local Hy-MT3 prompt exceeds the configured context")
+            raise HyMT3TextLimitError("Local Hy-MT3 prompt exceeds the configured context")
 
         response = session.post(
             endpoint,
@@ -615,7 +625,7 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                 "top_k": 20,
                 "repeat_penalty": 1.05,
                 "seed": 27,
-                "max_tokens": HY_MT3_MAX_OUTPUT_TOKENS,
+                "max_tokens": output_limit,
             },
             timeout=_hy_mt3_timeout(80 if deadline is not None else 40, deadline),
             allow_redirects=False,
@@ -637,7 +647,7 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
         finish_reason, result = None, ""
     if finish_reason == "length":
         print("event=local_model status=failed category=truncated_response")
-        raise RuntimeError("Local Hy-MT3 returned an incomplete translation")
+        raise HyMT3TextLimitError("Local Hy-MT3 returned an incomplete translation")
     if not result:
         print("event=local_model status=failed category=empty_response")
         raise RuntimeError("Local Hy-MT3 returned no translation")
@@ -812,21 +822,31 @@ def clean_mentions(event_message) -> str:
     if not text:
         return ""
         
+    structured_mentions_removed = False
     if hasattr(event_message, 'mention') and event_message.mention:
         try:
             mentees = sorted(event_message.mention.mentees, key=lambda m: m.index, reverse=True)
-            for mentee in mentees:
-                start = mentee.index
-                end = start + mentee.length
-                text = text[:start] + text[end:]
+            if TRANSLATION_PROVIDER == "hy_mt3_local":
+                encoded = text.encode("utf-16-le")
+                for mentee in mentees:
+                    start = 2 * mentee.index
+                    end = start + 2 * mentee.length
+                    encoded = encoded[:start] + " ".encode("utf-16-le") + encoded[end:]
+                text = encoded.decode("utf-16-le")
+                structured_mentions_removed = bool(mentees)
+            else:
+                for mentee in mentees:
+                    start = mentee.index
+                    end = start + mentee.length
+                    text = text[:start] + text[end:]
         except Exception:
             print("event=message status=mention_cleanup_failed")
             
     if TRANSLATION_PROVIDER == "hy_mt3_local":
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        cleaned = "\n".join(
-            " ".join(re.sub(r"(?:^|\s)@[^\s]+", " ", line).split()) for line in lines
-        ).strip()
+        if not structured_mentions_removed:
+            lines = [re.sub(r"(?:^|\s)@[^\s]+", " ", line) for line in lines]
+        cleaned = "\n".join(" ".join(line.split()) for line in lines).strip()
         try:
             target, _ = _hy_mt3_detect_target(cleaned)
         except RuntimeError:
@@ -834,7 +854,8 @@ def clean_mentions(event_message) -> str:
         if target == "Thai":
             return cleaned
 
-    text = re.sub(r'(?:^|\s)@[^\s]+', ' ', text)
+    if not structured_mentions_removed:
+        text = re.sub(r'(?:^|\s)@[^\s]+', ' ', text)
     return re.sub(r'\s+', ' ', text).strip()
 
 # ============================================================
@@ -871,7 +892,7 @@ class DelayedGroupReply:
         except Exception:
             print("event=line_reply status=notice_failed")
 
-    def finish(self, text):
+    def finish(self, text, *, failure_message=None):
         with self.lock:
             if self.finished:
                 return False
@@ -885,7 +906,7 @@ class DelayedGroupReply:
         if remaining <= 0 or (use_push and not text):
             return False
         if not text:
-            text = "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ"
+            text = failure_message or "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ"
         if len(text.encode("utf-16-le")) // 2 > 5000:
             return False
         message = TextSendMessage(text=text)
@@ -1038,7 +1059,10 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
     except Exception as e:
         print("event=message status=provider_error")
         if delayed_reply:
-            delayed_reply.finish(None)
+            advice = None
+            if isinstance(e, HyMT3TextLimitError):
+                advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
+            delayed_reply.finish(None, failure_message=advice)
         elif "user location is not supported" in str(e).lower():
             reply_to_line(reply_token, "⚠️ ผู้ให้บริการ AI ปฏิเสธคำขอจากพื้นที่ให้บริการนี้ กรุณาแจ้งผู้ดูแลระบบครับ", target_id=target)
         else:
