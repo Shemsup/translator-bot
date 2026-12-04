@@ -781,8 +781,9 @@ def _hy_mt3_normalize_written_quantities(text, language):
     if language == "chinese":
         digit = "".join(_CHINESE_DIGITS)
         return re.sub(
-            rf"(?<![{digit}十百千万億亿])([{digit}])[点點]([{digit}]+)(?=\s*(?:公斤|千克|克|袋|元|度|米|升))",
-            lambda m: f"{_CHINESE_DIGITS[m[1]]}." + "".join(str(_CHINESE_DIGITS[c]) for c in m[2]),
+            rf"(?<![\d{digit}十百千万億亿])(\d+|[{digit}])[点點]([\d{digit}]+)(?=\s*(?:公斤|千克|克|袋|元|度|米|升))",
+            lambda m: str(int(m[1]) if m[1].isdecimal() else _CHINESE_DIGITS[m[1]]) + "."
+            + "".join(str(int(c) if c.isdecimal() else _CHINESE_DIGITS[c]) for c in m[2]),
             text,
         )
 
@@ -794,10 +795,13 @@ def _hy_mt3_normalize_written_quantities(text, language):
     unit = r"(?=\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|องศา|เมตร|ลิตร))"
     whole = rf"({_THAI_NUMBER_PATTERN})"
     text = re.sub(
-        whole + rf"\s*จุด\s*((?:(?:{_THAI_DIGIT_PATTERN})\s*)+)" + unit,
-        lambda m: complete_value(m, f"{_hy_mt3_thai_integer(m[1])}." + "".join(
-            str(_THAI_DIGITS[digit]) for digit in re.findall(_THAI_DIGIT_PATTERN, m[2])
-        )),
+        rf"(\d+|{_THAI_NUMBER_PATTERN})\s*จุด\s*((?:(?:\d|{_THAI_DIGIT_PATTERN})\s*)+)" + unit,
+        lambda m: complete_value(
+            m, str(int(m[1]) if m[1].isdecimal() else _hy_mt3_thai_integer(m[1])) + "." + "".join(
+                str(int(digit) if digit.isdecimal() else _THAI_DIGITS[digit])
+                for digit in re.findall(rf"\d|{_THAI_DIGIT_PATTERN}", m[2])
+            ),
+        ),
         text,
     )
     return re.sub(
@@ -812,11 +816,20 @@ def _hy_mt3_confident_numbers(text, language):
     # Defer written decimals to the semantic check instead of reading a prefix or suffix.
     if language == "chinese":
         digit = "".join(_CHINESE_DIGITS)
-        text, written_decimals = re.subn(rf"[{digit}十百千万億亿]+[点點][{digit}]+", " ", text)
-        incomplete = bool(written_decimals or re.search(rf"[{digit}][百千万億亿]", text))
+        text, written_decimals = re.subn(rf"[\d{digit}十百千万億亿]+\s*[点點]\s*[\d{digit}]+", " ", text)
+        incomplete = bool(
+            written_decimals or re.search(rf"[{digit}][百千万億亿]", text)
+            or re.search(r"(?:零下|负|負)\s*(?:约|約|大约|大約|大概|接近|近)", text)
+        )
     else:
-        text, written_decimals = re.subn(rf"{_THAI_NUMBER_PATTERN}\s*จุด\s*(?:(?:{_THAI_DIGIT_PATTERN})\s*)+", " ", text)
-        incomplete = bool(written_decimals or re.search(rf"(?:{_THAI_DIGIT_PATTERN})\s*(?:ร้อย|พัน|หมื่น|แสน|ล้าน)", text))
+        text, written_decimals = re.subn(
+            rf"(?:\d+|{_THAI_NUMBER_PATTERN})\s*จุด\s*(?:(?:\d+|{_THAI_DIGIT_PATTERN})\s*)+",
+            " ", text,
+        )
+        incomplete = bool(
+            written_decimals or re.search(rf"(?:{_THAI_DIGIT_PATTERN})\s*(?:ร้อย|พัน|หมื่น|แสน|ล้าน)", text)
+            or re.search(r"ลบ\s*(?:ประมาณ|ราว|เกือบ)", text)
+        )
 
     half_suffix = (r"\s*(?:公斤|千克|克|袋|元|度|只|个|分钟|小时)\s*半" if language == "chinese"
                    else r"\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง)\s*ครึ่ง")
