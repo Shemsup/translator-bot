@@ -764,12 +764,19 @@ class TranslatorBotTest(unittest.TestCase):
                 self.assertEqual(result, "ขอทวนหน่อย\nถ้าผ่าน ผู้รับจ่าย\nแต่ถ้าไม่ผ่าน (พบสารตกค้าง) ผู้ส่งจ่าย"
                                  + expected_sep + "ผมเข้าใจถูกไหม?")
                 self.assertIn("我想确认一下：", model_inputs[-1])
-                self.assertNotIn("可以这样理解", model_inputs[-1])
+                self.assertTrue(model_inputs[-1].endswith("可以这样理解么？"))
 
-            for source in ("我明白了。你听明白了吗？", "明天安排检查水温。", "可以这样理解么？"):
+            for source in ("我明白了。你听明白了吗？", "明天安排检查水温。", "可以这样理解么？",
+                           "我明白了。她每周都会来，可以这样理解吗？"):
                 result = translator_bot.call_hy_mt3_generate("", [], source)
                 self.assertEqual(result, answer)
                 self.assertEqual(model_inputs[-1], source)
+
+            answer = "ถ้าผ่าน ผู้รับจ่าย\nถ้าไม่ผ่าน ผู้ส่งจ่าย\n\nผมเข้าใจถูกไหม?"
+            self.assertEqual(
+                translator_bot.call_hy_mt3_generate("", [], "我明白了。通过的话由收货方支付，不通过的话由供货方支付。\n\n可以这样理解么？"),
+                answer,
+            )
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
