@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import threading
 import unittest
 
-from ops.sheets_outbox import MAX_PAYLOAD_BYTES, MAX_ROWS, TTL_SECONDS, SheetsOutbox
+from ops.sheets_outbox import MAX_PAYLOAD_BYTES, MAX_ROWS, TTL_SECONDS, SheetsOutbox, delivery_tick
 
 
 class RaceSafeReceiver:
@@ -107,6 +107,75 @@ class SheetsOutboxTest(unittest.TestCase):
         self.assertCountEqual(results, ["confirmed", "already_settled"])
         self.assertEqual(len(receiver.rows), 1)
         self.assertEqual(self.stored_rows(), [(None, 0)])
+
+    def test_idle_tick_and_startup_after_24_hours_purge_without_new_messages(self):
+        self.assertEqual(self.enqueue("idle"), "queued")
+        self.now += TTL_SECONDS
+        no_send = lambda _: self.fail("Expired payload sent")
+        self.assertEqual(delivery_tick(self.outbox, no_send), "expired")
+        self.assertEqual(self.stored_rows(), [])
+        self.assertEqual(self.enqueue("shutdown"), "queued")
+        self.now += TTL_SECONDS + 1
+        self.outbox = self.reopen()
+        self.assertEqual(self.stored_rows(), [])
+        self.assertEqual(delivery_tick(self.outbox, no_send), "empty")
+
+    def test_retry_has_a_ceiling_and_retains_the_same_key(self):
+        self.assertEqual(self.enqueue("timeout"), "queued")
+        attempts, delays = [], []
+        def timeout(request):
+            attempts.append(request["key"])
+            raise TimeoutError("fixture")
+        self.assertEqual(delivery_tick(self.outbox, timeout, sleep=delays.append), "unconfirmed")
+        self.assertEqual(delays, [1, 2])
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(set(attempts)), 1)
+
+    def test_expiry_stops_retry_and_late_ack_does_not_restore_payload(self):
+        self.assertEqual(self.enqueue("next-to-expire"), "queued")
+        self.now += TTL_SECONDS - 1
+        self.assertEqual(self.enqueue("fresh"), "queued")
+        attempts = []
+        def timeout(request):
+            attempts.append(request["key"])
+            raise TimeoutError("fixture")
+        def advance(seconds):
+            self.now += seconds
+        self.assertEqual(delivery_tick(self.outbox, timeout, sleep=advance), "expired")
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(self.stored_rows()), 1)
+
+        self.now += TTL_SECONDS - 2
+        def late_ack(request):
+            self.now += 1
+            return {"key": request["key"], "status": "saved"}
+        self.assertEqual(delivery_tick(self.outbox, late_ack), "expired")
+        self.assertEqual(self.stored_rows(), [])
+
+    def test_conflict_is_quarantined_without_blocking_later_rows(self):
+        self.assertEqual(self.enqueue("conflict"), "queued")
+        self.assertEqual(self.enqueue("next"), "queued")
+        def conflict(request):
+            return {"key": request["key"], "status": "conflict"}
+        self.assertEqual(delivery_tick(self.outbox, conflict), "conflict")
+        self.outbox = self.reopen()
+        receiver = RaceSafeReceiver()
+        self.assertEqual(delivery_tick(self.outbox, receiver), "confirmed")
+        self.assertEqual(len(receiver.rows), 1)
+        self.assertCountEqual([blob is None for blob, _ in self.stored_rows()], [False, True])
+        self.assertEqual(delivery_tick(self.outbox, receiver), "empty")
+
+    def test_admission_rechecks_expiry_after_acquiring_transaction(self):
+        transaction = self.outbox._transaction
+        @contextlib.contextmanager
+        def blocked_transaction():
+            self.now += 1
+            with transaction() as db:
+                yield db
+        event_time = self.now - TTL_SECONDS + 1
+        self.outbox._transaction = blocked_transaction
+        self.assertEqual(self.enqueue("while-waiting", event_time=event_time), "expired")
+        self.assertEqual(self.stored_rows(), [])
 
     def test_owner_only_storage(self):
         self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)

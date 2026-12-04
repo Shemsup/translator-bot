@@ -38,8 +38,12 @@ class SheetsOutbox:
         with self._transaction() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS outbox(
                 key TEXT PRIMARY KEY, expires REAL NOT NULL,
-                payload BLOB, payload_bytes INTEGER NOT NULL
+                payload BLOB, payload_bytes INTEGER NOT NULL,
+                blocked INTEGER NOT NULL DEFAULT 0
             )""")
+            columns = {column[1] for column in db.execute("PRAGMA table_info(outbox)")}
+            if "blocked" not in columns:
+                db.execute("ALTER TABLE outbox ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")
             self._expire(db, self.clock())
 
     @staticmethod
@@ -73,18 +77,18 @@ class SheetsOutbox:
             isinstance(text, str) and text for text in (raw_text, translated_text)
         ):
             raise ValueError("A translation and supported mode are required")
-        now = self.clock()
         event_time = event_time_ms / 1000
-        if event_time > now + 60:
-            raise ValueError("LINE event time is in the future")
-        expires = min(now, event_time) + TTL_SECONDS
         payload = json.dumps({
             "timestamp_ms": event_time_ms, "mode": mode,
             "raw_text": raw_text, "translated_text": translated_text,
         }, ensure_ascii=False, separators=(",", ":")).encode()
 
         with self._transaction() as db:
+            now = self.clock()
             self._expire(db, now)
+            if event_time > now + 60:
+                raise ValueError("LINE event time is in the future")
+            expires = min(now, event_time) + TTL_SECONDS
             if expires <= now:
                 return "expired"
             if db.execute("SELECT 1 FROM outbox WHERE key = ?", (key,)).fetchone():
@@ -94,16 +98,18 @@ class SheetsOutbox:
             ).fetchone()
             if rows >= MAX_ROWS or size + len(payload) > MAX_PAYLOAD_BYTES:
                 return "full"
-            db.execute("INSERT INTO outbox VALUES (?, ?, ?, ?)", (key, expires, payload, len(payload)))
+            db.execute("INSERT INTO outbox(key, expires, payload, payload_bytes) VALUES (?, ?, ?, ?)", (key, expires, payload, len(payload)))
         return "queued"
 
-    def deliver_one(self, receiver):
+    def deliver_one(self, receiver, *, delivery_key=None):
         with self._transaction() as db:
             now = self.clock()
             expired = self._expire(db, now)
-            row = db.execute(
-                "SELECT key, payload, expires FROM outbox WHERE payload IS NOT NULL ORDER BY rowid LIMIT 1"
-            ).fetchone()
+            query = "SELECT key, payload, expires FROM outbox WHERE payload IS NOT NULL AND blocked=0"
+            if delivery_key is None:
+                row = db.execute(query + " ORDER BY rowid LIMIT 1").fetchone()
+            else:
+                row = db.execute(query + " AND key=?", (delivery_key,)).fetchone()
         if row is None:
             return "expired" if expired else "empty"
 
@@ -116,14 +122,44 @@ class SheetsOutbox:
             ack = receiver({"action": "log_chat_idempotent", "key": key, "entry": json.loads(payload)})
         except OSError:
             return "unconfirmed"
-        if not isinstance(ack, dict) or ack.get("key") != key or ack.get("status") not in ("saved", "duplicate"):
+        if expires <= self.clock():
+            self.purge_expired()
+            return "expired"
+        if not isinstance(ack, dict) or ack.get("key") != key:
+            return "unconfirmed"
+        if ack.get("status") == "conflict":
+            with self._transaction() as db:
+                self._expire(db, self.clock())
+                db.execute("UPDATE outbox SET blocked=1 WHERE key=? AND expires=? AND payload IS NOT NULL",
+                           (key, expires))
+            return "conflict"
+        if ack.get("status") not in ("saved", "duplicate"):
             return "unconfirmed"
 
         with self._transaction() as db:
             # Keep only the key to reject a duplicate LINE event for the rest of its window.
-            self._expire(db, self.clock())
+            now = self.clock()
+            self._expire(db, now)
+            if expires <= now:
+                return "expired"
             changed = db.execute(
-                "UPDATE outbox SET payload=NULL, payload_bytes=0 WHERE key=? AND expires=? AND payload IS NOT NULL",
+                "UPDATE outbox SET payload=NULL, payload_bytes=0 WHERE key=? AND expires=? AND payload IS NOT NULL AND blocked=0",
                 (key, expires),
             ).rowcount
         return "confirmed" if changed else "already_settled"
+
+
+def delivery_tick(outbox, receiver, *, sleep=time.sleep):
+    """Fixture scheduler entry point. Call even when no messages have arrived."""
+    key = None
+
+    def remember_key(request):
+        nonlocal key
+        key = request["key"]
+        return receiver(request)
+
+    for delay in (1, 2, None):
+        result = outbox.deliver_one(remember_key, delivery_key=key)
+        if result != "unconfirmed" or delay is None:
+            return result
+        sleep(delay)

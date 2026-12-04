@@ -20,10 +20,15 @@ to implement the contract below.
   before returning `{key, status: "saved"}`. A matching row already present
   returns `{key, status: "duplicate"}`. A same-key mismatch returns a conflict.
   A timeout after the write is safe to retry against this contract.
+- A scheduled fixture tick attempts the same key at most three times, waiting
+  one and two seconds between unconfirmed attempts. A conflict blocks that
+  row from further automatic delivery until expiry, allowing later rows to
+  proceed. An expired row never starts another attempt, and a late response
+  cannot restore a deleted payload.
 - Only a matching acknowledgement deletes the local payload. A local receipt
   retains the key until expiry. After expiry the row is ineligible for
-  delivery, including after restart. Startup, queue activity and a periodic
-  call to `purge_expired()` are needed to remove expired payload. When the
+  delivery, including after restart. Startup, queue activity and scheduled
+  calls to `delivery_tick()` remove expired payload. When the
   Mac is off, removal happens at the next startup. Expired and rejected
   admissions must be counted separately from confirmed writes.
 - Crash before the SQLite commit, full capacity, expiry without confirmation,
