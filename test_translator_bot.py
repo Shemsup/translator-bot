@@ -660,6 +660,15 @@ class TranslatorBotTest(unittest.TestCase):
             translator_bot.HY_MT3_API_KEY_FILE = str(key_file)
             self.assertEqual(translator_bot.load_hy_mt3_api_key(), "local-test-token")
 
+    def test_local_health_requires_matching_worker_readiness_key(self):
+        client = translator_bot.app.test_client()
+        key = "shem-fixture-key"
+        with patch.dict(os.environ, {"LINE_LOCAL_READINESS_KEY": key}):
+            self.assertNotEqual(client.get("/health", headers={"X-Local-Readiness": key}).data, b"ready")
+            translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+            self.assertNotEqual(client.get("/health", headers={"X-Local-Readiness": "wrong"}).data, b"ready")
+            self.assertEqual(client.get("/health", headers={"X-Local-Readiness": key}).data, b"ready")
+
     def test_debug_config_names_local_provider_without_endpoint_or_key_file(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         translator_bot.HY_MT3_API_KEY_FILE = "/private/runtime/local.key"

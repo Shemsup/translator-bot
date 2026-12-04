@@ -1111,6 +1111,11 @@ def callback():
 
 @app.route("/health", methods=["GET"])
 def health():
+    readiness_key = os.environ.get("LINE_LOCAL_READINESS_KEY", "")
+    if TRANSLATION_PROVIDER == "hy_mt3_local" and readiness_key and hmac.compare_digest(
+        request.headers.get("X-Local-Readiness", "").encode(), readiness_key.encode()
+    ):
+        return "ready", 200
     return f"OK ({TRANSLATE_PROMPT_VERSION})", 200
 
 def require_admin_token():
