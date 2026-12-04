@@ -668,6 +668,12 @@ class TranslatorBotTest(unittest.TestCase):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         self.assertEqual(translator_bot.clean_mentions(chinese), "1. 明天测水温\n\n2. 低于26度不要喂")
         self.assertEqual(translator_bot.clean_mentions(thai), "ตรวจอุณหภูมิน้ำ งดให้อาหาร")
+        thai_mention = "@" + "ก" * 45
+        chinese_mention = "@" + "群" * 45
+        with_thai_mention = SimpleNamespace(text=f"{thai_mention} 1. 测水温\n2. 不要喂")
+        with_chinese_mention = SimpleNamespace(text=f"{chinese_mention} วัดน้ำ\nงดให้อาหาร")
+        self.assertEqual(translator_bot.clean_mentions(with_thai_mention), "1. 测水温\n2. 不要喂")
+        self.assertEqual(translator_bot.clean_mentions(with_chinese_mention), "วัดน้ำ งดให้อาหาร")
         prompt = translator_bot._hy_mt3_compact_prompt("", chinese.text)
         self.assertIn("Keep a short instruction on one line", prompt)
         self.assertIn("condition together with", prompt)

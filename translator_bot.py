@@ -734,13 +734,16 @@ def clean_mentions(event_message) -> str:
             print("event=message status=mention_cleanup_failed")
             
     if TRANSLATION_PROVIDER == "hy_mt3_local":
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        cleaned = "\n".join(
+            " ".join(re.sub(r"(?:^|\s)@[^\s]+", " ", line).split()) for line in lines
+        ).strip()
         try:
-            target, _ = _hy_mt3_detect_target(text)
+            target, _ = _hy_mt3_detect_target(cleaned)
         except RuntimeError:
             target = None
         if target == "Thai":
-            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-            return "\n".join(" ".join(re.sub(r"(?:^|\s)@[^\s]+", " ", line).split()) for line in lines).strip()
+            return cleaned
 
     text = re.sub(r'(?:^|\s)@[^\s]+', ' ', text)
     return re.sub(r'\s+', ' ', text).strip()
