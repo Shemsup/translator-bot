@@ -818,7 +818,7 @@ def _hy_mt3_confident_numbers(text, language):
         digit = "".join(_CHINESE_DIGITS)
         text, written_decimals = re.subn(rf"[\d{digit}十百千万億亿]+\s*[点點]\s*[\d{digit}]+", " ", text)
         incomplete = bool(
-            written_decimals or re.search(rf"[{digit}][百千万億亿]", text)
+            written_decimals or re.search(rf"(?:\d\s*十|[\d{digit}]\s*(?:[百萬万億亿]|千(?!克)))", text)
             or re.search(r"(?:零下|负|負)\s*(?:约|約|大约|大約|大概|接近|近)", text)
         )
     else:
@@ -827,7 +827,7 @@ def _hy_mt3_confident_numbers(text, language):
             " ", text,
         )
         incomplete = bool(
-            written_decimals or re.search(rf"(?:{_THAI_DIGIT_PATTERN})\s*(?:ร้อย|พัน|หมื่น|แสน|ล้าน)", text)
+            written_decimals or re.search(rf"(?:\d\s*สิบ|(?:\d|{_THAI_DIGIT_PATTERN})\s*(?:ร้อย|พัน|หมื่น|แสน|ล้าน))", text)
             or re.search(r"ลบ\s*(?:ประมาณ|ราว|เกือบ)", text)
         )
 

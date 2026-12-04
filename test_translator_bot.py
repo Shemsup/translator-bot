@@ -1207,6 +1207,16 @@ class TranslatorBotTest(unittest.TestCase):
             self.assertTrue(translator_bot._hy_mt3_translation_checks(source, translation))
         self.assertFalse(translator_bot._hy_mt3_translation_checks("准备3.5公斤。", "เตรียม 3.8 กิโลกรัม"))
 
+    def test_mixed_magnitude_quantities_defer_to_semantic_review(self):
+        for source, translation in (
+            ("เตรียม 2 พันกรัม", "准备2000克。"),
+            ("准备2千元。", "เตรียม 2000 หยวน"),
+        ):
+            with self.subTest(source=source):
+                self.assertTrue(translator_bot._hy_mt3_translation_checks(source, translation))
+                self.assertTrue(translator_bot._hy_mt3_translation_checks(translation, source))
+        self.assertFalse(translator_bot._hy_mt3_translation_checks("准备30克。", "เตรียม 60 กรัม"))
+
     def test_mixed_written_quantities_reach_reviewer_with_only_number_notation_normalized(self):
         seen = []
 
