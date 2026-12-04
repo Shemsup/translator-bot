@@ -501,10 +501,12 @@ def _hy_mt3_thai_layout(source: str, translation: str) -> str:
     # Format a matched pass/fail pair without moving clauses or editing words.
     source_pair = re.findall(
         r"(?<![不没未无否非])(?<!没有)((?:没有|[不没未])?(?:通过|合格))"
-        r"(?:的话|（[^（）\n]+）[ \t]*那么|\([^()\n]+\)[ \t]*那么)", source,
+        r"(?:的话|（[^（）\n]+）[ \t]*那么|\([^()\n]+\)[ \t]*那么)"
+        r"|(?:但)?如果(?:检测|检验)?((?:没有|[不没未])?(?:通过|合格))[，,]\s*就", source,
     )
+    source_pair = [first or second for first, second in source_pair]
     thai_pair = list(re.finditer(
-        r"(?:^|[ \t]+)(?P<clause>(?:(?:แล้ว|แต่)[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?:[ \t]*การตรวจ)?(?=$|[ \t.,!?。！？]|ก็)(?![ \t]*ไป))",
+        r"(?:^|[ \t]+)(?P<clause>(?:(?:แล้ว|แต่)[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?:[ \t]*การตรวจ)?(?=$|[ \t.,!?。！？(（]|ก็)(?![ \t]*ไป))",
         translation, re.MULTILINE,
     ))
     if len(source_pair) == len(thai_pair) == 2:
@@ -530,6 +532,20 @@ def _hy_mt3_thai_layout(source: str, translation: str) -> str:
 
 
 def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate") -> str:
+    model_text = user_text
+    confirmation = None
+    if mode == "translate" and _hy_mt3_detect_target(user_text)[1] == "chinese":
+        confirmation = re.fullmatch(
+            r"(?P<body>我(?:大概)?明白了(?=[。，、,\s])[\s\S]*?)"
+            r"(?P<separator>\n[ \t]*\n[ \t]*|[，,][ \t]*|(?<=[。！？])[ \t\n]*)"
+            r"可以这样理解[吗么][？?]", user_text,
+        )
+        if confirmation:
+            model_text = re.sub(
+                r"(^|[。！？\n][ \t]*)能否理解为[，,]?", r"\1我想确认一下：",
+                confirmation["body"].rstrip(),
+            )
+
     endpoint = _hy_mt3_local_endpoint()
     token = load_hy_mt3_api_key()
     session = requests.Session()
@@ -537,8 +553,8 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     try:
         candidates = [
-            _hy_mt3_chat_messages(system_prompt, history, user_text, include_history=True, mode=mode),
-            _hy_mt3_chat_messages(system_prompt, history, user_text, include_history=False, mode=mode),
+            _hy_mt3_chat_messages(system_prompt, history, model_text, include_history=True, mode=mode),
+            _hy_mt3_chat_messages(system_prompt, history, model_text, include_history=False, mode=mode),
         ]
         if candidates[0] == candidates[1]:
             candidates.pop(0)
@@ -604,6 +620,9 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
         result = _hy_mt3_enforce_shrimp_feed_term(user_text, source_language, result)
         if source_language == "chinese":
             result = _hy_mt3_thai_layout(user_text, result)
+            if confirmation:
+                separator = "\n\n" if confirmation["separator"].count("\n") >= 2 else " "
+                result += separator + "ผมเข้าใจถูกไหม?"
     return result
 
 
