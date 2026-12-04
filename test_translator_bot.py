@@ -1065,6 +1065,18 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertEqual(push.push_message.call_args.args[1].text, expected)
         self.assertEqual(log.call_args.args[3], expected)
 
+    def test_delayed_split_keeps_single_line_boundaries_inside_short_parts(self):
+        first = "请核对每项产品信息。" * 7 + "\n\n\n型号 No 3"
+        second = "检查完再告诉我。"
+        source = first + "\n\n" + second
+        with patch.object(translator_bot, "_hy_mt3_split_chinese_message", return_value=(first, second)), \
+             patch.object(translator_bot.time, "monotonic", return_value=0), \
+             patch.object(translator_bot, "call_hy_mt3_generate", side_effect=[
+                 translator_bot.HyMT3TextLimitError("fixture"), "ส่วนแรก", "ส่วนสอง",
+             ]) as model:
+            self.assertEqual(translator_bot._translate_delayed_hy_mt3("", [], source, 90), "ส่วนแรก\nส่วนสอง")
+        self.assertEqual(model.call_args_list[1].args[2], first.replace("\n\n\n", "\n"))
+
     def test_delayed_split_failure_sends_only_advice_within_original_deadline(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
@@ -1256,6 +1268,7 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             ("温度零下5度。", "อุณหภูมิ -5 องศา"),
             ("温度负5度。", "อุณหภูมิ ลบ 5 องศา"),
             ("อุณหภูมิลบห้าองศา", "温度零下五度。"),
+            ("ลบ 5 องศาจากค่าที่วัดได้", "从测量值中减去5度。"),
         ]
         for source, translation in fixtures:
             with self.subTest(source=source, translation=translation):
@@ -1270,9 +1283,33 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             self.assertFalse(translator_bot._hy_mt3_translation_checks(source, translation))
 
     def test_verified_uncertain_number_representation_goes_to_semantic_verifier(self):
-        self.assertTrue(translator_bot._hy_mt3_translation_checks(
-            "请准备105公斤。", "เตรียมหนึ่งร้อยห้ากิโลกรัม",
-        ))
+        for source, translation in (
+                ("请准备105公斤。", "เตรียมหนึ่งร้อยห้ากิโลกรัม"),
+                ("准备三点五公斤。", "เตรียม 3.5 กิโลกรัม"),
+                ("เตรียมสองจุดห้ากิโลกรัม", "准备2.5公斤。"),
+                ("ลบ 5 องศา", "零下5度。")):
+            self.assertTrue(translator_bot._hy_mt3_translation_checks(source, translation))
+        self.assertFalse(translator_bot._hy_mt3_translation_checks("准备3.5公斤。", "เตรียม 3.8 กิโลกรัม"))
+
+    def test_ambiguous_written_decimal_reaches_semantic_verifier(self):
+        for destination, verdict in (("เตรียม 3.5 กิโลกรัม", True), ("เตรียม 3.8 กิโลกรัม", False)):
+            with self.subTest(verdict=verdict):
+                calls = []
+
+                def fake_post(url, **kwargs):
+                    calls.append(url)
+                    if url.endswith("/input_tokens"):
+                        return FakeResponse(200, {"input_tokens": 120})
+                    return FakeResponse(200, {"choices": [{"finish_reason": "stop", "message": {
+                        "content": json.dumps({"ok": verdict}),
+                    }}]})
+
+                with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+                     patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
+                    self.assertIs(translator_bot._hy_mt3_verify_translation(
+                        "", "准备三点五公斤。", destination, translator_bot.time.monotonic() + 12,
+                    ), verdict)
+                self.assertEqual(len(calls), 2)
 
     def test_local_verifier_rejects_bad_numbers_and_instruction_omission_without_network(self):
         cases = [

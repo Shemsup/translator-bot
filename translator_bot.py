@@ -751,7 +751,8 @@ def _translate_delayed_hy_mt3(system_prompt, history, text, deadline, **options)
             pending = len(parts) - index
             if split_deadline - time.monotonic() < pending * DELAYED_SPLIT_MIN_SECONDS_PER_PART:
                 raise HyMT3TextLimitError("Insufficient time to translate all sections")
-            translations.append(call_hy_mt3_generate(system_prompt, [], part, deadline=split_deadline, **options))
+            model_part = re.sub(r"\n(?:[ \t]*\n)+", "\n", part)
+            translations.append(call_hy_mt3_generate(system_prompt, [], model_part, deadline=split_deadline, **options))
             if time.monotonic() >= split_deadline:
                 raise HyMT3TextLimitError("Local Hy-MT3 split deadline expired")
         return "\n".join(translations)
@@ -768,6 +769,13 @@ _THAI_NUMBER_PATTERN = rf"(?:(?:ยี่|{_THAI_DIGIT_PATTERN})?สิบ(?:เ
 
 
 def _hy_mt3_confident_numbers(text, language):
+    # Defer written decimals to the semantic check instead of reading a prefix or suffix.
+    if language == "chinese":
+        digit = "".join(_CHINESE_DIGITS)
+        text = re.sub(rf"[{digit}十百千万]+[点點][{digit}]+", " ", text)
+    else:
+        text = re.sub(rf"{_THAI_NUMBER_PATTERN}\s*จุด\s*(?:(?:{_THAI_DIGIT_PATTERN})\s*)+", " ", text)
+
     half_suffix = (r"\s*(?:公斤|千克|克|袋|元|度|只|个|分钟|小时)\s*半" if language == "chinese"
                    else r"\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง)\s*ครึ่ง")
 
@@ -775,16 +783,26 @@ def _hy_mt3_confident_numbers(text, language):
         before = text[:start].rstrip()
         if language == "chinese" and before.endswith(("零下", "负", "負")):
             value = -abs(value)
-        elif language == "thai" and before.endswith("ลบ") and re.match(r"\s*(?:องศา|°)", text[end:]):
-            value = -abs(value)
+        elif language == "thai" and before.endswith("ลบ"):
+            degrees = re.match(r"\s*(?:องศา|°[Cc]?)\s*(จาก)?", text[end:])
+            if degrees and not degrees[1]:
+                if not re.search(r"(?:อุณหภูมิ|อยู่ที่|ต่ำกว่า|เท่ากับ|ติด)\s*ลบ$", before):
+                    return None
+                value = -abs(value)
         if re.match(half_suffix, text[end:]):
             return value + Decimal("-0.5" if value < 0 else "0.5")
         return value
 
     numbers = Counter()
+
+    def record(value, start, end):
+        value = with_sign_and_unit_half(value, start, end)
+        if value is not None:
+            numbers[value] += 1
+
     for match in re.finditer(r"(?:(?<![A-Za-z\d])[-−])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text):
         value = Decimal(match[0].replace(",", "").replace("−", "-"))
-        numbers[with_sign_and_unit_half(value, match.start(), match.end())] += 1
+        record(value, match.start(), match.end())
     if language == "chinese":
         digit = "".join(_CHINESE_DIGITS)
         pattern = rf"(?<![{digit}十百千万億亿点])([{digit}]?十[{digit}]?|[{digit}])(?=\s*(?:号|袋|公斤|千克|克|元|点|度|只|个|分钟|小时))"
@@ -795,7 +813,7 @@ def _hy_mt3_confident_numbers(text, language):
                 number = 10 * _CHINESE_DIGITS.get(tens, 1) + _CHINESE_DIGITS.get(ones, 0)
             else:
                 number = _CHINESE_DIGITS[value]
-            numbers[with_sign_and_unit_half(number, match.start(), match.end())] += 1
+            record(number, match.start(), match.end())
     else:
         pattern = rf"(?:บ่อ(?:ที่|หมายเลข)?|หมายเลข)\s*({_THAI_NUMBER_PATTERN})|({_THAI_NUMBER_PATTERN})(?=\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง))"
         for match in re.finditer(pattern, text):
@@ -809,7 +827,10 @@ def _hy_mt3_confident_numbers(text, language):
                 number = 10 * tens + ones
             else:
                 number = _THAI_DIGITS[value]
-            numbers[with_sign_and_unit_half(number, match.start(), match.end()) if match[2] else number] += 1
+            if match[2]:
+                record(number, match.start(), match.end())
+            else:
+                numbers[number] += 1
     return numbers
 
 
