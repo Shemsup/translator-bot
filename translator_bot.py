@@ -768,17 +768,29 @@ _THAI_NUMBER_PATTERN = rf"(?:(?:ยี่|{_THAI_DIGIT_PATTERN})?สิบ(?:เ
 
 
 def _hy_mt3_confident_numbers(text, language):
-    numbers = Counter(Decimal(number.replace(",", "")) for number in
-                      re.findall(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text))
+    half_suffix = (r"\s*(?:公斤|千克|克|袋|元|度|只|个|分钟|小时)\s*半" if language == "chinese"
+                   else r"\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง)\s*ครึ่ง")
+
+    def with_unit_half(value, end):
+        if re.match(half_suffix, text[end:]):
+            return value + Decimal("-0.5" if value < 0 else "0.5")
+        return value
+
+    numbers = Counter()
+    for match in re.finditer(r"(?:(?<![A-Za-z0-9])[-−])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text):
+        value = Decimal(match[0].replace(",", "").replace("−", "-"))
+        numbers[with_unit_half(value, match.end())] += 1
     if language == "chinese":
         digit = "".join(_CHINESE_DIGITS)
         pattern = rf"(?<![{digit}十百千万億亿点])([{digit}]?十[{digit}]?|[{digit}])(?=\s*(?:号|袋|公斤|千克|克|元|点|度|只|个|分钟|小时))"
-        for value in re.findall(pattern, text):
+        for match in re.finditer(pattern, text):
+            value = match[0]
             if "十" in value:
                 tens, ones = value.split("十")
-                numbers[10 * _CHINESE_DIGITS.get(tens, 1) + _CHINESE_DIGITS.get(ones, 0)] += 1
+                number = 10 * _CHINESE_DIGITS.get(tens, 1) + _CHINESE_DIGITS.get(ones, 0)
             else:
-                numbers[_CHINESE_DIGITS[value]] += 1
+                number = _CHINESE_DIGITS[value]
+            numbers[with_unit_half(number, match.end())] += 1
     else:
         pattern = rf"(?:บ่อ(?:ที่|หมายเลข)?|หมายเลข)\s*({_THAI_NUMBER_PATTERN})|({_THAI_NUMBER_PATTERN})(?=\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง))"
         for match in re.finditer(pattern, text):
@@ -789,9 +801,10 @@ def _hy_mt3_confident_numbers(text, language):
                 tens, ones = value.split("สิบ")
                 tens = 2 if tens == "ยี่" else _THAI_DIGITS.get(tens, 1)
                 ones = 1 if ones == "เอ็ด" else _THAI_DIGITS.get(ones, 0)
-                numbers[10 * tens + ones] += 1
+                number = 10 * tens + ones
             else:
-                numbers[_THAI_DIGITS[value]] += 1
+                number = _THAI_DIGITS[value]
+            numbers[with_unit_half(number, match.end()) if match[2] else number] += 1
     return numbers
 
 
