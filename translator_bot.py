@@ -893,11 +893,17 @@ class DelayedGroupReply:
             if use_push:
                 if self.quote_token:
                     message.quote_token = self.quote_token
-                LineBotApi(CHANNEL_ACCESS_TOKEN).push_message(
+                client = LineBotApi(CHANNEL_ACCESS_TOKEN)
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                client.push_message(
                     self.group_id, message, retry_key=self.retry_key,
                     timeout=Timeout(total=remaining, connect=2, read=3),
                 )
             else:
+                if time.monotonic() - self.started >= DELAYED_REPLY_CUTOFF:
+                    return False
                 line_bot_api.reply_message(self.reply_token, message, timeout=(2, 3))
         except Exception:
             print("event=line_reply status=delayed_delivery_failed")
@@ -1009,16 +1015,10 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
             system_prompt, history_snapshot = get_translate_session(session_key)
 
         if delayed_reply:
-            if not delayed_translation_slots.acquire(blocking=False):
-                delayed_reply.finish(None)
-                return
-            try:
-                delayed_reply.timer.start()
-                translated_text = call_hy_mt3_generate(
-                    system_prompt, history_snapshot, query_text, deadline=delayed_reply.deadline,
-                )
-            finally:
-                delayed_translation_slots.release()
+            delayed_reply.timer.start()
+            translated_text = call_hy_mt3_generate(
+                system_prompt, history_snapshot, query_text, deadline=delayed_reply.deadline,
+            )
             if time.monotonic() >= delayed_reply.deadline:
                 delayed_reply.finish(None)
                 return
@@ -1419,6 +1419,13 @@ def diag_gemini():
 # ============================================================
 # LINE Event Listeners
 # ============================================================
+def _process_delayed_group_message(*args):
+    try:
+        process_text_message(*args)
+    finally:
+        delayed_translation_slots.release()
+
+
 @handler.add(MessageEvent, message=TextMessage)
 def handle_text_message(event):
     target_id = getattr(event.source, 'group_id', None) or getattr(event.source, 'room_id', None) or getattr(event.source, 'user_id', None)
@@ -1441,13 +1448,6 @@ def handle_text_message(event):
             and event_id and not text.startswith(("+", "?", "？"))):
         started = time.monotonic()
         event_key = (group_id, event_id)
-        with delayed_events_lock:
-            for key in tuple(delayed_events):
-                if started - delayed_events[key] >= DELAYED_EVENT_TTL:
-                    del delayed_events[key]
-            if event_key in delayed_events or len(delayed_events) >= DELAYED_EVENT_LIMIT:
-                return
-            delayed_events[event_key] = started
         quote_token = None
         payload = request.get_json(force=True, silent=True) or {}
         for raw_event in payload.get("events", []):
@@ -1459,12 +1459,28 @@ def handle_text_message(event):
                     quote_token = token
                 break
         delayed_reply = DelayedGroupReply(reply_token, group_id, event_id, quote_token, started)
+        with delayed_events_lock:
+            for key in tuple(delayed_events):
+                if started - delayed_events[key] >= DELAYED_EVENT_TTL:
+                    del delayed_events[key]
+            if event_key in delayed_events or len(delayed_events) >= DELAYED_EVENT_LIMIT:
+                return
+            if not delayed_translation_slots.acquire(blocking=False):
+                print("event=message status=blocked reason=delayed_capacity")
+                return
+            delayed_events[event_key] = started
 
     args = (reply_token, user_id, text, target_id)
-    if delayed_reply is not None:
-        args += (delayed_reply,)
-    thread = threading.Thread(target=process_text_message, args=args)
-    thread.start()
+    if delayed_reply is None:
+        threading.Thread(target=process_text_message, args=args).start()
+        return
+    try:
+        threading.Thread(target=_process_delayed_group_message, args=(*args, delayed_reply)).start()
+    except Exception:
+        delayed_translation_slots.release()
+        with delayed_events_lock:
+            delayed_events.pop(event_key, None)
+        raise
 
 @handler.add(MessageEvent, message=ImageMessage)
 def handle_image_message(event):
