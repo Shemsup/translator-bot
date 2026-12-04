@@ -817,8 +817,22 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                 self.assertEqual(translator_bot._hy_mt3_thai_layout(source, elapsed), elapsed)
         two_negative = "未通过的话由卖家支付，不通过的话由买家支付。"
         self.assertEqual(translator_bot._hy_mt3_thai_layout(two_negative, answer), answer)
+        neither_passed = "没有通过的话由卖家支付，不通过的话由买家支付。"
+        self.assertEqual(translator_bot._hy_mt3_thai_layout(neither_passed, answer), answer)
         mixed = "通过的话由卖家支付，尚未通过的话由买家支付。"
         self.assertEqual(translator_bot._hy_mt3_thai_layout(mixed, answer), expected)
+        annotated = "通过的话由客户支付，不通过（指发现不合格项）那么由供应商支付。"
+        annotated_answer = "ค่าตรวจ ถ้าผ่าน ลูกค้าจ่าย แต่ถ้าไม่ผ่าน (พบรายการไม่ตรงเกณฑ์) ผู้จัดหาจ่าย"
+        annotated_answer = annotated_answer.replace("ถ้าผ่าน", "ถ้าผ่านการตรวจ")
+        annotated_expected = annotated_answer.replace(" ถ้าผ่าน", "\nถ้าผ่าน").replace(" แต่ถ้า", "\nแต่ถ้า")
+        for source_with_notes in (annotated, annotated.replace("（", "(").replace("）", ")")):
+            with self.subTest(source=source_with_notes):
+                self.assertEqual(
+                    translator_bot._hy_mt3_thai_layout(source_with_notes, annotated_answer), annotated_expected,
+                )
+        self.assertEqual(
+            translator_bot._hy_mt3_thai_layout(annotated.replace("那么", ""), annotated_answer), annotated_answer,
+        )
         question = "คุณเข้าใจที่ผมพูดไหม?"
         self.assertEqual(translator_bot._hy_mt3_thai_layout("你听明白了吗？", question), question)
 
