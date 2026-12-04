@@ -25,6 +25,7 @@ class SupervisorTest(unittest.TestCase):
                     parent = {"UNRELATED_PARENT_VALUE": "synthetic"}
                     if parent_value is not None:
                         parent["HY_MT3_DELAYED_REPLY"] = parent_value
+                        parent["HY_MT3_VERIFY_TRANSLATIONS"] = parent_value
                     with patch.dict(os.environ, parent, clear=True):
                         env = supervisor.worker_env(vault, model_key, "synthetic-ready")
                     for name, value in fixture.items():
@@ -35,11 +36,11 @@ class SupervisorTest(unittest.TestCase):
                     self.assertEqual(env["HY_MT3_API_KEY_FILE"], str(model_key))
                     self.assertEqual(env["HY_MT3_API_BASE_URL"], "http://127.0.0.1:51337/v1/chat/completions")
                     worker = subprocess.run(
-                        [sys.executable, "-c", "import translator_bot; print(int(translator_bot.HY_MT3_DELAYED_REPLY))"],
+                        [sys.executable, "-c", "import translator_bot; print(int(translator_bot.HY_MT3_DELAYED_REPLY), int(translator_bot.HY_MT3_VERIFY_TRANSLATIONS))"],
                         cwd=supervisor.ROOT, env={**env, "DISABLE_BACKGROUND_WORKERS": "1"},
                         capture_output=True, text=True, check=True, timeout=10,
                     )
-                    self.assertEqual(worker.stdout.splitlines()[-1], "1" if parent_value == "1" else "0")
+                    self.assertEqual(worker.stdout.splitlines()[-1], "1 1" if parent_value == "1" else "0 0")
 
     def test_waits_after_spawn_failure_and_closes_tunnel_when_model_stops_responding(self):
         handlers = {}
