@@ -25,6 +25,7 @@ from googleapiclient.http import MediaIoBaseUpload
 
 from collections import Counter, deque
 import sys
+import subprocess
 
 app = Flask(__name__)
 
@@ -1221,6 +1222,23 @@ def clean_mentions(event_message) -> str:
 # ============================================================
 # ตัวหลักประมวลผลข้อความแปลภาษา (Text Mode)
 # ============================================================
+def _report_delayed_delivery(status, elapsed, *, method=None, category=None):
+    fields = ["event=line_reply", f"status={status}"]
+    if method:
+        fields.append(f"method={method}")
+    if category:
+        fields.append(f"category={category}")
+    fields.append(f"elapsed_s={int(elapsed)}")
+    entry = " ".join(fields)
+    print(entry)
+    if sys.platform == "darwin" and os.environ.get("LINE_LOCAL_READINESS_KEY"):
+        try:
+            subprocess.run(["/usr/bin/logger", "-t", "shem-translator-delivery", entry],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 class DelayedGroupReply:
     def __init__(self, reply_token, group_id, event_id, quote_token, started):
         self.reply_token = reply_token
@@ -1250,7 +1268,7 @@ class DelayedGroupReply:
                 notification_disabled=True, timeout=(2, 3),
             )
         except Exception:
-            print("event=line_reply status=notice_failed")
+            _report_delayed_delivery("notice_failed", time.monotonic() - self.started, method="reply")
 
     def finish(self, text, *, failure_message=None):
         with self.lock:
@@ -1265,7 +1283,7 @@ class DelayedGroupReply:
             self.timer.cancel()
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            print(f"event=line_reply status=deadline_expired elapsed_s={int(elapsed)}")
+            _report_delayed_delivery("deadline_expired", time.monotonic() - self.started)
             return False
         if use_push and not text and not failure_message:
             return False
@@ -1275,28 +1293,33 @@ class DelayedGroupReply:
             return False
         message = TextSendMessage(text=text)
         try:
-            if use_push:
-                if self.quote_token:
-                    message.quote_token = self.quote_token
-                client = LineBotApi(CHANNEL_ACCESS_TOKEN)
-                remaining = self.deadline - time.monotonic()
-                if remaining <= 0:
-                    print(f"event=line_reply status=deadline_expired elapsed_s={int(time.monotonic() - self.started)}")
-                    return False
-                client.push_message(
-                    self.group_id, message, retry_key=self.retry_key,
-                    timeout=Timeout(total=remaining, connect=2, read=3),
-                )
-            else:
-                if time.monotonic() - self.started >= DELAYED_REPLY_CUTOFF:
-                    return False
-                line_bot_api.reply_message(self.reply_token, message, timeout=(2, 3))
+            if not use_push:
+                if time.monotonic() - self.started < DELAYED_REPLY_CUTOFF:
+                    line_bot_api.reply_message(self.reply_token, message, timeout=(2, 3))
+                    if failure_message:
+                        _report_delayed_delivery("failure_notice_sent", time.monotonic() - self.started, method="reply")
+                    return True
+                use_push = True
+            if self.quote_token:
+                message.quote_token = self.quote_token
+            client = LineBotApi(CHANNEL_ACCESS_TOKEN)
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                _report_delayed_delivery("deadline_expired", time.monotonic() - self.started, method="push")
+                return False
+            client.push_message(
+                self.group_id, message, retry_key=self.retry_key,
+                timeout=Timeout(total=remaining, connect=2, read=3),
+            )
+            if failure_message:
+                _report_delayed_delivery("failure_notice_sent", time.monotonic() - self.started, method="push")
         except Exception as error:
             code = getattr(error, "status_code", None)
             category = f"{code // 100}xx" if type(code) is int and 400 <= code <= 599 else "transport_or_sdk"
-            method = "push" if use_push else "reply"
-            print(f"event=line_reply status=delayed_delivery_failed method={method} "
-                  f"category={category} elapsed_s={int(time.monotonic() - self.started)}")
+            if code == 429:
+                category = "rate_limited"
+            _report_delayed_delivery("delayed_delivery_failed", time.monotonic() - self.started,
+                                     method="push" if use_push else "reply", category=category)
             return False
         return True
 
