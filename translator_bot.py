@@ -497,20 +497,22 @@ def _hy_mt3_input_tokens_url(endpoint: str) -> str:
     return parsed._replace(path=parsed.path + "/input_tokens", query="", fragment="").geturl()
 
 
-def _hy_mt3_thai_layout(source: str, translation: str) -> str:
-    # Format a matched pass/fail pair without moving clauses or editing words.
+def _hy_mt3_chinese_condition_polarities(source: str) -> list:
     source_pair = re.findall(
         r"(?<![不没未无否非])(?<!没有)((?:没有|[不没未])?(?:通过|合格))"
         r"(?:的话|（[^（）\n]+）[ \t]*那么|\([^()\n]+\)[ \t]*那么)"
         r"|(?:但)?如果(?:检测|检验)?((?:没有|[不没未])?(?:通过|合格))[，,]\s*就", source,
     )
-    source_pair = [first or second for first, second in source_pair]
+    return [(first or second).startswith(("不", "没", "未")) for first, second in source_pair]
+
+
+def _hy_mt3_thai_layout(source: str, translation: str) -> str:
+    source_polarity = _hy_mt3_chinese_condition_polarities(source)
     thai_pair = list(re.finditer(
         r"(?:^|[ \t]+)(?P<clause>(?:(?:แล้ว|แต่)[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?:[ \t]*การตรวจ)?(?=$|[ \t.,!?。！？(（]|ก็)(?![ \t]*ไป))",
         translation, re.MULTILINE,
     ))
-    if len(source_pair) == len(thai_pair) == 2:
-        source_polarity = [word.startswith(("不", "没", "未")) for word in source_pair]
+    if len(source_polarity) == len(thai_pair) == 2:
         thai_polarity = [match["polarity"] == "ไม่ผ่าน" for match in thai_pair]
         if source_polarity == thai_polarity and source_polarity[0] != source_polarity[1]:
             for match in reversed(thai_pair):
@@ -540,10 +542,12 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
             r"(?P<separator>\n[ \t]*\n[ \t]*|[，,][ \t]*|(?<=[。！？])[ \t\n]*)"
             r"可以这样理解[吗么][？?]", user_text,
         )
+        if confirmation and _hy_mt3_chinese_condition_polarities(user_text) not in ([False, True], [True, False]):
+            confirmation = None
         if confirmation:
             model_text = re.sub(
                 r"(^|[。！？\n][ \t]*)能否理解为[，,]?", r"\1我想确认一下：",
-                confirmation["body"].rstrip(),
+                user_text,
             )
 
     endpoint = _hy_mt3_local_endpoint()
@@ -621,8 +625,15 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
         if source_language == "chinese":
             result = _hy_mt3_thai_layout(user_text, result)
             if confirmation:
-                separator = "\n\n" if confirmation["separator"].count("\n") >= 2 else " "
-                result += separator + "ผมเข้าใจถูกไหม?"
+                closing_question = re.search(
+                    r"(?<!\S)(?:ผม)?เข้าใจ(?:แบบนี้|อย่างนี้)?(?:ได้|ถูก|ถูกต้อง)?"
+                    r"(?:ไหม|มั้ย)(?:ครับ)?[?？]?$", result,
+                )
+                if closing_question:
+                    result = result[:closing_question.start()] + "ผมเข้าใจถูกไหม?"
+                elif not re.search(r"(?:เข้าใจ|ตีความ)[^\n?？]{0,35}(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)[^\n]*$", result):
+                    separator = "\n\n" if confirmation["separator"].count("\n") >= 2 else " "
+                    result += separator + "ผมเข้าใจถูกไหม?"
     return result
 
 
