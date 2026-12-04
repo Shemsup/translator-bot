@@ -28,6 +28,7 @@ def worker_env(vault, model_key, readiness_key):
         'PYTHONDONTWRITEBYTECODE': '1',
         'TRANSLATION_PROVIDER': 'hy_mt3_local',
         'LINE_LOCAL_READINESS_KEY': readiness_key,
+        'HY_MT3_DELAYED_REPLY': '1' if os.environ.get('HY_MT3_DELAYED_REPLY') == '1' else '0',
         'HY_MT3_API_KEY_FILE': str(model_key),
         'HY_MT3_API_BASE_URL': 'http://127.0.0.1:51337/v1/chat/completions',
     }
