@@ -855,6 +855,21 @@ class TranslatorBotTest(unittest.TestCase):
         self.assertEqual(isolated.headers["X-Line-Retry-Key"], job.retry_key)
         self.assertNotIn("X-Line-Retry-Key", shared.headers)
 
+    def test_delayed_push_rechecks_deadline_after_sdk_setup(self):
+        clock = Mock(return_value=89.99)
+        push = Mock()
+
+        def prepare_client(*args):
+            clock.return_value = 90.01
+            return push
+
+        with patch.object(translator_bot.time, "monotonic", clock), \
+             patch.object(translator_bot.threading, "Timer"), \
+             patch.object(translator_bot, "LineBotApi", side_effect=prepare_client):
+            job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
+            self.assertFalse(job.finish("คำแปลครบ"))
+        push.push_message.assert_not_called()
+
     def test_delayed_group_job_starts_one_model_call_and_never_sends_partial(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
@@ -896,7 +911,7 @@ class TranslatorBotTest(unittest.TestCase):
         other_group = "C" + "4" * 32
         translator_bot.ALLOWED_USER_ID = f"{SYNTHETIC_GROUP},{other_group}"
         events = []
-        for i, group in enumerate((SYNTHETIC_GROUP, other_group)):
+        for i, group in enumerate((SYNTHETIC_GROUP, other_group, SYNTHETIC_GROUP)):
             event = {"type": "message", "webhookEventId": f"event-{i}",
                      "replyToken": f"reply-{i}", "source": {"type": "group", "groupId": group, "userId": SYNTHETIC_USER},
                      "timestamp": 1796400000000,
@@ -914,6 +929,7 @@ class TranslatorBotTest(unittest.TestCase):
 
         with patch.object(translator_bot, "HY_MT3_DELAYED_REPLY", True), \
              patch.object(translator_bot, "delayed_events", {}), \
+             patch.object(translator_bot, "delayed_translation_slots", Mock(**{"acquire.side_effect": [True, True, False]})), \
              patch.object(translator_bot.threading, "Thread", side_effect=make_thread), \
              patch.object(translator_bot.threading, "Timer"):
             response = translator_bot.app.test_client().post(
@@ -923,6 +939,19 @@ class TranslatorBotTest(unittest.TestCase):
         self.assertEqual([(args[3], args[4].quote_token) for args in threads],
                          [(SYNTHETIC_GROUP, "quote-0"), (other_group, "quote-1")])
         self.assertNotEqual(threads[0][4].retry_key, threads[1][4].retry_key)
+
+    def test_delayed_worker_retains_slot_through_completion_and_releases_on_error(self):
+        slots = Mock()
+
+        def job_fails(*args):
+            slots.release.assert_not_called()
+            raise RuntimeError("synthetic send failure")
+
+        with patch.object(translator_bot, "delayed_translation_slots", slots), \
+             patch.object(translator_bot, "process_text_message", side_effect=job_fails):
+            with self.assertRaisesRegex(RuntimeError, "synthetic send failure"):
+                translator_bot._process_delayed_group_message("reply", SYNTHETIC_USER, "查水温")
+        slots.release.assert_called_once_with()
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
