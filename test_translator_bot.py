@@ -1240,6 +1240,30 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertEqual(translator_bot._hy_mt3_polish_verified_candidate("请确认 No 3。", draft), expected)
         self.assertEqual(translator_bot._hy_mt3_polish_verified_candidate("ช่วยยืนยันรุ่น", draft), draft)
 
+    def test_verified_numbers_support_words_digits_and_thousands_in_both_directions(self):
+        fixtures = [
+            ("检查一号池。", "ตรวจบ่อหมายเลข 1"),
+            ("还有两袋，每袋二十公斤。", "เหลือ 2 ถุง ถุงละ 20 กิโลกรัม"),
+            ("总价10000元。", "ราคาทั้งหมด 10,000 หยวน"),
+            ("ตรวจบ่อหนึ่ง", "检查1号池。"),
+            ("เหลือสองถุง ถุงละยี่สิบกิโลกรัม", "还有2袋，每袋20公斤。"),
+            ("费用三十元。", "ค่าใช้จ่าย 30 หยวน"),
+            ("金额10,000元。", "ยอด ๑๐,๐๐๐ หยวน"),
+        ]
+        for source, translation in fixtures:
+            with self.subTest(source=source, translation=translation):
+                self.assertTrue(translator_bot._hy_mt3_translation_checks(source, translation))
+        for source, translation in (("费用30元。", "ค่าใช้จ่าย 60 หยวน"),
+                                    ("费用三十元。", "ค่าใช้จ่าย 60 หยวน"),
+                                    ("ใช้สองถุง", "使用6袋。"),
+                                    ("金额10000元。", "ยอด 10,500 หยวน")):
+            self.assertFalse(translator_bot._hy_mt3_translation_checks(source, translation))
+
+    def test_verified_uncertain_number_representation_goes_to_semantic_verifier(self):
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(
+            "请准备105公斤。", "เตรียมหนึ่งร้อยห้ากิโลกรัม",
+        ))
+
     def test_local_verifier_rejects_bad_numbers_and_instruction_omission_without_network(self):
         cases = [
             ("买家支付300元。", "ผู้ซื้อจ่าย 200 หยวน"),
