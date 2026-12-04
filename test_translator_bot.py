@@ -705,6 +705,25 @@ class TranslatorBotTest(unittest.TestCase):
             self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), answer)
 
 
+    def test_local_thai_layout_formats_only_matching_pass_fail_pair(self):
+        import re
+        source = "我大概明白了。通过的话由卖家支付，不通过的话由买家支付。\n\n可以这样理解么？"
+        answer = "ผมพอเข้าใจแล้ว ถ้าผ่าน ผู้ขายจ่าย ถ้าไม่ผ่าน ผู้ซื้อจ่าย\n\nผมเข้าใจแบบนี้ถูกไหม"
+        expected = "ผมพอเข้าใจแล้ว\nถ้าผ่าน ผู้ขายจ่าย\nถ้าไม่ผ่าน ผู้ซื้อจ่าย\n\nผมเข้าใจแบบนี้ถูกไหม"
+        result = translator_bot._hy_mt3_thai_layout(source, answer)
+        self.assertEqual(result, expected)
+        self.assertEqual(re.sub(r"\s+", " ", result), re.sub(r"\s+", " ", answer))
+        self.assertEqual(translator_bot._hy_mt3_thai_layout(source, result), result)
+        joined = "ผมพอเข้าใจแล้ว ถ้าผ่าน ผู้ขายจ่าย แล้วถ้าไม่ผ่าน ผู้ซื้อจ่าย"
+        self.assertEqual(
+            translator_bot._hy_mt3_thai_layout(source, joined),
+            "ผมพอเข้าใจแล้ว\nถ้าผ่าน ผู้ขายจ่าย\nแล้วถ้าไม่ผ่าน ผู้ซื้อจ่าย",
+        )
+        reversed_answer = "ผมพอเข้าใจแล้ว ถ้าไม่ผ่าน ผู้ซื้อจ่าย ถ้าผ่าน ผู้ขายจ่าย"
+        self.assertEqual(translator_bot._hy_mt3_thai_layout(source, reversed_answer), reversed_answer)
+        question = "คุณเข้าใจที่ผมพูดไหม?"
+        self.assertEqual(translator_bot._hy_mt3_thai_layout("你听明白了吗？", question), question)
+
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
         key = "shem-fixture-key"
