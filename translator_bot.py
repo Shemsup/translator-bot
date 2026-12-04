@@ -11,6 +11,8 @@ import re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib3.util import Timeout
+from uuid import NAMESPACE_URL, uuid5
 from flask import Flask, request, abort
 from flask import Response
 from linebot import LineBotApi, WebhookHandler
@@ -59,6 +61,15 @@ HY_MT3_API_BASE_URL = os.environ.get(
     "http://127.0.0.1:51337/v1/chat/completions",
 ).strip()
 HY_MT3_API_KEY_FILE = os.environ.get("HY_MT3_API_KEY_FILE", "").strip()
+HY_MT3_DELAYED_REPLY = os.environ.get("HY_MT3_DELAYED_REPLY") == "1"
+DELAYED_NOTICE_SECONDS = 40
+DELAYED_REPLY_CUTOFF = 55
+DELAYED_JOB_SECONDS = 90
+DELAYED_EVENT_TTL = 120
+DELAYED_EVENT_LIMIT = 128
+delayed_events = {}
+delayed_events_lock = threading.Lock()
+delayed_translation_slots = threading.BoundedSemaphore(4)
 HY_MT3_CONTEXT_TOKENS = 2048
 HY_MT3_MAX_OUTPUT_TOKENS = 256
 HY_MT3_CONTEXT_RESERVE_TOKENS = 64
@@ -530,7 +541,16 @@ def _hy_mt3_thai_layout(source: str, translation: str) -> str:
     return translation
 
 
-def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate") -> str:
+def _hy_mt3_timeout(read_seconds, deadline):
+    if deadline is None:
+        return (2, read_seconds)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("Local Hy-MT3 translation deadline expired")
+    return Timeout(total=remaining, connect=2, read=read_seconds)
+
+
+def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate", *, deadline=None) -> str:
     model_text = user_text
     confirmation = None
     if mode == "translate" and _hy_mt3_detect_target(user_text)[1] == "chinese":
@@ -567,7 +587,7 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                     input_token_url,
                     headers=headers,
                     json={"messages": messages},
-                    timeout=(2, 10),
+                    timeout=_hy_mt3_timeout(10, deadline),
                     allow_redirects=False,
                 )
                 count_data = count_response.json() if count_response.status_code == 200 else {}
@@ -597,7 +617,7 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                 "seed": 27,
                 "max_tokens": HY_MT3_MAX_OUTPUT_TOKENS,
             },
-            timeout=(2, 40),
+            timeout=_hy_mt3_timeout(80 if deadline is not None else 40, deadline),
             allow_redirects=False,
         )
     except requests.RequestException:
@@ -820,7 +840,72 @@ def clean_mentions(event_message) -> str:
 # ============================================================
 # ตัวหลักประมวลผลข้อความแปลภาษา (Text Mode)
 # ============================================================
-def process_text_message(reply_token: str, user_id: str, text: str, target_id: str = None):
+class DelayedGroupReply:
+    def __init__(self, reply_token, group_id, event_id, quote_token, started):
+        self.reply_token = reply_token
+        self.group_id = group_id
+        self.quote_token = quote_token
+        self.retry_key = str(uuid5(NAMESPACE_URL, f"translator-bot:{group_id}:{event_id}"))
+        self.started = started
+        self.deadline = started + DELAYED_JOB_SECONDS
+        self.lock = threading.Lock()
+        self.finished = False
+        self.notice_attempted = False
+        self.timer = threading.Timer(max(0, started + DELAYED_NOTICE_SECONDS - time.monotonic()), self.notify)
+        self.timer.daemon = True
+
+    def notify(self):
+        with self.lock:
+            self._notify()
+
+    def _notify(self):
+        elapsed = time.monotonic() - self.started
+        if self.finished or self.notice_attempted or not (DELAYED_NOTICE_SECONDS <= elapsed < DELAYED_REPLY_CUTOFF):
+            return
+        self.notice_attempted = True
+        try:
+            line_bot_api.reply_message(
+                self.reply_token, TextSendMessage(text="ขอเวลาแปลเพิ่มสักครู่นะครับ"),
+                notification_disabled=True, timeout=(2, 3),
+            )
+        except Exception:
+            print("event=line_reply status=notice_failed")
+
+    def finish(self, text):
+        with self.lock:
+            if self.finished:
+                return False
+            elapsed = time.monotonic() - self.started
+            use_push = self.notice_attempted or elapsed >= DELAYED_NOTICE_SECONDS
+            if text and use_push:
+                self._notify()
+            self.finished = True
+            self.timer.cancel()
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or (use_push and not text):
+            return False
+        if not text:
+            text = "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ"
+        if len(text.encode("utf-16-le")) // 2 > 5000:
+            return False
+        message = TextSendMessage(text=text)
+        try:
+            if use_push:
+                if self.quote_token:
+                    message.quote_token = self.quote_token
+                LineBotApi(CHANNEL_ACCESS_TOKEN).push_message(
+                    self.group_id, message, retry_key=self.retry_key,
+                    timeout=Timeout(total=remaining, connect=2, read=3),
+                )
+            else:
+                line_bot_api.reply_message(self.reply_token, message, timeout=(2, 3))
+        except Exception:
+            print("event=line_reply status=delayed_delivery_failed")
+            return False
+        return True
+
+
+def process_text_message(reply_token: str, user_id: str, text: str, target_id: str = None, delayed_reply=None):
     target = target_id or user_id
     if not is_user_allowed(user_id, target_id):
         print("event=message status=blocked reason=unauthorized")
@@ -923,11 +1008,27 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
         else:
             system_prompt, history_snapshot = get_translate_session(session_key)
 
-        translated_text = call_translation_generate(
-            system_prompt, history_snapshot, query_text, mode="explain" if is_explain_mode else "translate"
-        )
+        if delayed_reply:
+            if not delayed_translation_slots.acquire(blocking=False):
+                delayed_reply.finish(None)
+                return
+            try:
+                delayed_reply.timer.start()
+                translated_text = call_hy_mt3_generate(
+                    system_prompt, history_snapshot, query_text, deadline=delayed_reply.deadline,
+                )
+            finally:
+                delayed_translation_slots.release()
+            if time.monotonic() >= delayed_reply.deadline:
+                delayed_reply.finish(None)
+                return
+        else:
+            translated_text = call_translation_generate(
+                system_prompt, history_snapshot, query_text, mode="explain" if is_explain_mode else "translate"
+            )
         append_session_turn(target_store, session_key, query_text, translated_text)
-        delivered = reply_to_line(reply_token, translated_text, target_id=target)
+        delivered = (delayed_reply.finish(translated_text) if delayed_reply
+                     else reply_to_line(reply_token, translated_text, target_id=target))
         if delivered:
             print("✅ ประมวลผลและส่งข้อความผ่าน LINE สำเร็จ")
         else:
@@ -936,7 +1037,9 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
         enqueue_chat_log(user_id, target, query_text, translated_text, mode="explain" if is_explain_mode else "translate")
     except Exception as e:
         print("event=message status=provider_error")
-        if "user location is not supported" in str(e).lower():
+        if delayed_reply:
+            delayed_reply.finish(None)
+        elif "user location is not supported" in str(e).lower():
             reply_to_line(reply_token, "⚠️ ผู้ให้บริการ AI ปฏิเสธคำขอจากพื้นที่ให้บริการนี้ กรุณาแจ้งผู้ดูแลระบบครับ", target_id=target)
         else:
             reply_to_line(reply_token, "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ", target_id=target)
@@ -1330,7 +1433,37 @@ def handle_text_message(event):
         print("ℹ️ ข้อความว่างเปล่าหลังเคลียร์ @mention จึงข้ามการแปล")
         return
         
-    thread = threading.Thread(target=process_text_message, args=(reply_token, user_id, text, target_id))
+    delayed_reply = None
+    group_id = getattr(event.source, "group_id", None)
+    event_id = getattr(event, "webhook_event_id", None)
+    if (HY_MT3_DELAYED_REPLY and TRANSLATION_PROVIDER == "hy_mt3_local"
+            and group_id and group_id in restricted_line_ids(ALLOWED_USER_ID)
+            and event_id and not text.startswith(("+", "?", "？"))):
+        started = time.monotonic()
+        event_key = (group_id, event_id)
+        with delayed_events_lock:
+            for key in tuple(delayed_events):
+                if started - delayed_events[key] >= DELAYED_EVENT_TTL:
+                    del delayed_events[key]
+            if event_key in delayed_events or len(delayed_events) >= DELAYED_EVENT_LIMIT:
+                return
+            delayed_events[event_key] = started
+        quote_token = None
+        payload = request.get_json(force=True, silent=True) or {}
+        for raw_event in payload.get("events", []):
+            if (raw_event.get("webhookEventId") == event_id
+                    and raw_event.get("source", {}).get("groupId") == group_id
+                    and raw_event.get("message", {}).get("id") == event.message.id):
+                token = raw_event["message"].get("quoteToken")
+                if isinstance(token, str) and token:
+                    quote_token = token
+                break
+        delayed_reply = DelayedGroupReply(reply_token, group_id, event_id, quote_token, started)
+
+    args = (reply_token, user_id, text, target_id)
+    if delayed_reply is not None:
+        args += (delayed_reply,)
+    thread = threading.Thread(target=process_text_message, args=args)
     thread.start()
 
 @handler.add(MessageEvent, message=ImageMessage)

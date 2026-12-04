@@ -11,7 +11,7 @@ import sys
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ["DISABLE_BACKGROUND_WORKERS"] = "1"
 os.environ["GEMINI_API_KEY"] = "test-key"
@@ -898,6 +898,121 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
              patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
             with self.assertRaisesRegex(RuntimeError, "incomplete translation"):
                 translator_bot.call_hy_mt3_generate("", [], source)
+
+    def test_delayed_group_reply_selects_one_delivery_and_silences_notice(self):
+        for elapsed, notice_first, expected in (
+                (39, False, ["reply"]), (40, False, ["notice", "push"]),
+                (40, True, ["notice", "push"]), (41, True, ["notice", "push"]),
+                (61, False, ["push"]), (90, False, [])):
+            with self.subTest(elapsed=elapsed, notice_first=notice_first):
+                calls = []
+                client = Mock()
+                client.reply_message.side_effect = lambda token, message, **kw: calls.append(
+                    ("notice" if kw.get("notification_disabled") else "reply", token, message.as_json_dict()))
+                client.push_message.side_effect = lambda target, message, **kw: calls.append(
+                    ("push", target, message.as_json_dict(), kw["retry_key"]))
+                with patch.object(translator_bot.time, "monotonic", return_value=elapsed), \
+                     patch.object(translator_bot.threading, "Timer"), \
+                     patch.object(translator_bot, "line_bot_api", client), \
+                     patch.object(translator_bot, "LineBotApi", return_value=client):
+                    job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
+                    if notice_first:
+                        job.notify()
+                    job.finish("คำแปลครบ")
+                    job.notify()
+                    self.assertFalse(job.finish("คำแปลซ้ำ"))
+                self.assertEqual([call[0] for call in calls], expected)
+                for call in calls:
+                    if call[0] == "notice":
+                        self.assertEqual(call[2]["text"], "ขอเวลาแปลเพิ่มสักครู่นะครับ")
+                    if call[0] == "push":
+                        self.assertEqual(call[1:], (SYNTHETIC_GROUP, {
+                            "type": "text", "text": "คำแปลครบ", "quoteToken": "quote",
+                        }, job.retry_key))
+
+    def test_delayed_line_sdk_serializes_silent_notice_and_quoted_push(self):
+        shared = translator_bot.LineBotApi("test-token")
+        isolated = translator_bot.LineBotApi("test-token")
+        with patch.object(translator_bot.time, "monotonic", return_value=40), \
+             patch.object(translator_bot.threading, "Timer"), \
+             patch.object(translator_bot, "line_bot_api", shared), \
+             patch.object(translator_bot, "LineBotApi", return_value=isolated), \
+             patch.object(shared, "_post") as reply, patch.object(isolated, "_post") as push:
+            job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
+            self.assertTrue(job.finish("คำแปลครบ"))
+        self.assertTrue(json.loads(reply.call_args.kwargs["data"])["notificationDisabled"])
+        self.assertEqual(json.loads(push.call_args.kwargs["data"])["messages"][0]["quoteToken"], "quote")
+        self.assertEqual(isolated.headers["X-Line-Retry-Key"], job.retry_key)
+        self.assertNotIn("X-Line-Retry-Key", shared.headers)
+
+    def test_delayed_group_job_starts_one_model_call_and_never_sends_partial(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        for outcome in ("complete", "truncated", "push_failed", "notice_failed"):
+            with self.subTest(outcome=outcome):
+                clock = Mock(return_value=0)
+                sender = Mock()
+                push = Mock()
+                if outcome == "notice_failed":
+                    sender.reply_message.side_effect = OSError("fixture")
+                if outcome == "push_failed":
+                    push.push_message.side_effect = OSError("fixture")
+
+                def model(*args, **kwargs):
+                    self.assertEqual(kwargs["deadline"], 90)
+                    clock.return_value = 40
+                    job.notify()
+                    clock.return_value = 41
+                    if outcome == "truncated":
+                        raise RuntimeError("incomplete translation")
+                    return "คำแปลครบ"
+
+                with patch.object(translator_bot.time, "monotonic", clock), \
+                     patch.object(translator_bot.threading, "Timer"), \
+                     patch.object(translator_bot, "line_bot_api", sender), \
+                     patch.object(translator_bot, "LineBotApi", return_value=push), \
+                     patch.object(translator_bot, "call_hy_mt3_generate", side_effect=model) as generate, \
+                     patch.object(translator_bot, "enqueue_chat_log") as log:
+                    job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", None, 0)
+                    translator_bot.process_text_message("reply", SYNTHETIC_USER, "检查水温", SYNTHETIC_GROUP, job)
+                generate.assert_called_once()
+                sender.reply_message.assert_called_once()
+                self.assertTrue(sender.reply_message.call_args.kwargs["notification_disabled"])
+                self.assertEqual(push.push_message.call_count, int(outcome != "truncated"))
+                self.assertEqual(log.call_count, int(outcome != "truncated"))
+
+    def test_signed_delayed_webhook_binds_quote_event_and_group(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        other_group = "C" + "4" * 32
+        translator_bot.ALLOWED_USER_ID = f"{SYNTHETIC_GROUP},{other_group}"
+        events = []
+        for i, group in enumerate((SYNTHETIC_GROUP, other_group)):
+            event = {"type": "message", "webhookEventId": f"event-{i}",
+                     "replyToken": f"reply-{i}", "source": {"type": "group", "groupId": group, "userId": SYNTHETIC_USER},
+                     "timestamp": 1796400000000,
+                     "message": {"type": "text", "id": f"msg-{i}", "quoteToken": f"quote-{i}", "text": "查水温"}}
+            events.append(event)
+        body = json.dumps({"events": events + events[:1]}).encode()
+        signature = base64.b64encode(hmac.new(
+            (translator_bot.CHANNEL_SECRET or "dummy_channel_secret").encode(), body, hashlib.sha256,
+        ).digest()).decode()
+        threads = []
+
+        def make_thread(*, target, args):
+            threads.append(args)
+            return Mock()
+
+        with patch.object(translator_bot, "HY_MT3_DELAYED_REPLY", True), \
+             patch.object(translator_bot, "delayed_events", {}), \
+             patch.object(translator_bot.threading, "Thread", side_effect=make_thread), \
+             patch.object(translator_bot.threading, "Timer"):
+            response = translator_bot.app.test_client().post(
+                "/callback", data=body, headers={"X-Line-Signature": signature},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([(args[3], args[4].quote_token) for args in threads],
+                         [(SYNTHETIC_GROUP, "quote-0"), (other_group, "quote-1")])
+        self.assertNotEqual(threads[0][4].retry_key, threads[1][4].retry_key)
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
