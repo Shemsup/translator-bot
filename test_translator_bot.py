@@ -1367,6 +1367,17 @@ class TranslatorBotTest(unittest.TestCase):
                              translator_bot.time.monotonic() + 80, False), "แปลแล้ว")
         self.assertIs(model.call_args.kwargs["allow_long_output"], False)
 
+    def test_verified_retry_normalizes_only_colloquial_vocative_and_reviews_original(self):
+        source = "สองทุ่มแล้วนะเทอ"
+        with patch.object(translator_bot, "call_hy_mt3_generate", side_effect=["错译", "已经晚上八点了哦。"]) as model, \
+             patch.object(translator_bot, "_hy_mt3_verify_translation", side_effect=[False, True]) as review:
+            result = translator_bot._translate_and_verify(
+                "", [], source, translator_bot.time.monotonic() + 90, False,
+            )
+        self.assertEqual(result, "已经晚上八点了哦。")
+        self.assertEqual([call.args[2] for call in model.call_args_list], [source, "สองทุ่มแล้วนะเธอ"])
+        self.assertEqual([call.args[1] for call in review.call_args_list], [source, source])
+
     def test_verified_message_retries_at_most_once_and_records_only_delivered_results(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP

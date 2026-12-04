@@ -1009,9 +1009,12 @@ def _translate_and_verify(system_prompt, history, source, deadline, delayed):
         return result
     if translation_deadline - time.monotonic() < DELAYED_SPLIT_MIN_SECONDS_PER_PART:
         raise HyMT3VerificationError("Insufficient time for checked retry")
+    retry_source = source
+    if _hy_mt3_detect_target(source)[1] == "thai":
+        retry_source = re.sub(r"(นะ[ \t]*)เทอ(?=[.!?…\s]*$)", r"\1เธอ", source)
     try:
         result = call_hy_mt3_generate(
-            system_prompt, [], source, deadline=translation_deadline, quality=True, retry=True, allow_long_output=delayed,
+            system_prompt, [], retry_source, deadline=translation_deadline, quality=True, retry=True, allow_long_output=delayed,
         )
     except RuntimeError:
         raise HyMT3VerificationError("Checked retry could not complete") from None
