@@ -1,6 +1,12 @@
+import base64
+import hashlib
+import hmac
+import json
 import os
 import socket
 import unittest
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ["DISABLE_BACKGROUND_WORKERS"] = "1"
@@ -25,6 +31,19 @@ class FakeResponse:
         return self._payload
 
 
+class FakeSession:
+    def __init__(self, post):
+        self._post = post
+        self.trust_env = True
+        self.closed = False
+
+    def post(self, *args, **kwargs):
+        return self._post(*args, **kwargs)
+
+    def close(self):
+        self.closed = True
+
+
 class TranslatorBotTest(unittest.TestCase):
     def setUp(self):
         translator_bot.chat_sessions_translate.clear()
@@ -37,7 +56,26 @@ class TranslatorBotTest(unittest.TestCase):
         translator_bot.GEMINI_API_PROVIDER = "ai_studio"
         translator_bot.GEMINI_API_BASE_URL_OVERRIDE = ""
         translator_bot.GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com"
+        translator_bot.TRANSLATION_PROVIDER = "gemini"
+        translator_bot.HY_MT3_API_BASE_URL = "http://127.0.0.1:51337/v1/chat/completions"
+        translator_bot.HY_MT3_API_KEY_FILE = "/private/fake/hy-mt3-api.key"
         translator_bot.ADMIN_LOG_TOKEN = "admin-test-token"
+
+    def _signed_line_event(self, text, reply_token):
+        payload = {
+            "events": [{
+                "type": "message",
+                "replyToken": reply_token,
+                "source": {"type": "user", "userId": "U123456789"},
+                "timestamp": 1796400000000,
+                "message": {"type": "text", "id": "msg-synthetic", "text": text},
+            }]
+        }
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        signature = base64.b64encode(
+            hmac.new((translator_bot.CHANNEL_SECRET or "dummy_channel_secret").encode("utf-8"), body, hashlib.sha256).digest()
+        ).decode("ascii")
+        return body, signature
 
     def test_location_error_stops_without_retry_or_history_duplication(self):
         captured_calls = []
@@ -271,6 +309,321 @@ class TranslatorBotTest(unittest.TestCase):
         history = translator_bot.chat_sessions_translate["Ctranslate"]["history"]
         self.assertEqual(len(history), 4)
         self.assertEqual([item["role"] for item in history], ["user", "model", "user", "model"])
+
+    def test_hy_mt3_maps_prompt_history_and_bearer_to_local_chat_completions(self):
+        calls = []
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        session = FakeSession(None)
+
+        def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+            calls.append((url, headers, json, timeout, allow_redirects))
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 100})
+            return FakeResponse(200, {"choices": [{"message": {"content": "池塘水质正常"}}]})
+
+        session._post = fake_post
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="local-test-token", create=True), \
+             patch.object(translator_bot.requests, "Session", return_value=session):
+            result = translator_bot.call_translation_generate(
+                "system prompt",
+                [
+                    {"role": "user", "parts": [{"text": "previous source"}]},
+                    {"role": "model", "parts": [{"text": "previous translation"}]},
+                ],
+                "池塘水质正常",
+            )
+
+        self.assertEqual(result, "池塘水质正常")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "http://127.0.0.1:51337/v1/chat/completions/input_tokens")
+        url, headers, payload, timeout, allow_redirects = calls[-1]
+        self.assertEqual(url, "http://127.0.0.1:51337/v1/chat/completions")
+        self.assertEqual(headers["Authorization"], "Bearer local-test-token")
+        self.assertEqual([message["role"] for message in payload["messages"]], ["system", "user", "assistant", "user"])
+        self.assertEqual(payload["messages"][-1]["content"], "池塘水质正常")
+        self.assertIn("Translate into natural Thai", payload["messages"][0]["content"])
+        self.assertEqual(timeout, (2, 40))
+        self.assertFalse(session.trust_env)
+        self.assertFalse(allow_redirects)
+        self.assertTrue(session.closed)
+
+    def test_hy_mt3_filters_glossary_and_drops_history_to_fit_context(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        system_prompt = "Rules stay.\n<glossary>\nบ่อ = 池塘\nอาหารกุ้ง = 饲料\n</glossary>"
+        history = [
+            {"role": "user", "parts": [{"text": "older source"}]},
+            {"role": "model", "parts": [{"text": "older result"}]},
+            {"role": "user", "parts": [{"text": "latest source"}]},
+            {"role": "model", "parts": [{"text": "latest result"}]},
+        ]
+        calls = []
+        responses = iter([
+            FakeResponse(200, {"input_tokens": 1800}),
+            FakeResponse(200, {"input_tokens": 1300}),
+            FakeResponse(200, {"choices": [{"message": {"content": "池塘水质正常"}}]}),
+        ])
+        session = FakeSession(None)
+
+        def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+            calls.append((url, json, timeout, allow_redirects))
+            return next(responses)
+
+        session._post = fake_post
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="local-test-token", create=True), \
+             patch.object(translator_bot.requests, "Session", return_value=session):
+            result = translator_bot.call_translation_generate(system_prompt, history, "池塘的水质")
+
+        self.assertEqual(result, "池塘水质正常")
+        self.assertEqual([call[0] for call in calls], [
+            "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
+            "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
+            "http://127.0.0.1:51337/v1/chat/completions",
+        ])
+        first_system = calls[0][1]["messages"][0]["content"]
+        self.assertIn("池塘 -> บ่อ", first_system)
+        self.assertNotIn("饲料 -> อาหารกุ้ง", first_system)
+        placeholder_prompt = translator_bot._hy_mt3_compact_prompt(
+            "<glossary>\nค่าจับกุ้งบ่อ [เลข] = [编号]号塘捕虾费\n</glossary>",
+            "ค่าจับกุ้งบ่อ 38",
+        )
+        self.assertIn("[编号]号塘捕虾费", placeholder_prompt)
+        self.assertEqual(len(calls[0][1]["messages"]), 4)
+        self.assertEqual(len(calls[1][1]["messages"]), 2)
+        self.assertEqual(calls[1][1]["messages"][-1]["content"], "池塘的水质")
+        self.assertEqual(calls[2][1]["messages"], calls[1][1]["messages"])
+
+    def test_hy_mt3_prompt_selects_target_for_thai_chinese_and_mixed_text(self):
+        system_prompt = "<glossary>\nบ่อ = 池塘\n饲料 = อาหารกุ้ง\n</glossary>"
+        thai_prompt = translator_bot._hy_mt3_compact_prompt(system_prompt, "พรุ่งนี้ตรวจน้ำบ่อ B2 เวลา 08:30")
+        chinese_prompt = translator_bot._hy_mt3_compact_prompt(system_prompt, "明天检查B2池塘水质，08:30")
+        mixed_thai_prompt = translator_bot._hy_mt3_compact_prompt(system_prompt, "พรุ่งนี้检查池塘 B2")
+        mixed_chinese_prompt = translator_bot._hy_mt3_compact_prompt(system_prompt, "明天ตรวจน้ำบ่อ B2")
+
+        self.assertIn("natural Simplified Chinese", thai_prompt)
+        self.assertIn("natural Thai", chinese_prompt)
+        self.assertIn("mixed Thai/Chinese", mixed_thai_prompt)
+        self.assertIn("Simplified Chinese", mixed_thai_prompt)
+        self.assertIn("mixed Thai/Chinese", mixed_chinese_prompt)
+        self.assertIn("Thai", mixed_chinese_prompt)
+        self.assertIn("Preserve numbers, times, units", thai_prompt)
+        mixed_messages = translator_bot._hy_mt3_chat_messages(system_prompt, [], "พรุ่งนี้ตรวจน้ำบ่อ B2 เวลา 08:30", False)
+        self.assertEqual(mixed_messages[-1]["content"], "พรุ่งนี้ตรวจน้ำบ่อ B2 เวลา 08:30")
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            translator_bot._hy_mt3_compact_prompt(system_prompt, "ก池")
+        with self.assertRaisesRegex(RuntimeError, "unsupported"):
+            translator_bot._hy_mt3_compact_prompt(system_prompt, "B2 08:30")
+
+    def test_hy_mt3_explain_mode_keeps_chinese_output(self):
+        glossary = "<glossary>\nจับกุ้งปิดบ่อ = 关塘\n</glossary>"
+        prompt = translator_bot._hy_mt3_compact_prompt(glossary, "ช่วยอธิบายบ่อ", mode="explain")
+        chinese_prompt = translator_bot._hy_mt3_compact_prompt(glossary, "请解释关塘", mode="explain")
+        self.assertIn("explain", prompt)
+        self.assertIn("Simplified Chinese", prompt)
+        self.assertNotIn("关塘 -> จับกุ้งปิดบ่อ", chinese_prompt)
+
+    def test_hy_mt3_does_not_treat_unit_slash_as_glossary_alias(self):
+        system_prompt = (
+            "<glossary>\n"
+            "กุ้งไซส์ใหญ่พิเศษ (ต่ำกว่า 25 ตัว/กก.) = 大于25只/公斤 (กุ้งขนาดใหญ่)\n"
+            "อาหารกุ้ง = 饲料\n"
+            "</glossary>"
+        )
+        source = "饲料还有2袋，每袋20公斤。先用旧的，不要开新袋。"
+        prompt = translator_bot._hy_mt3_compact_prompt(system_prompt, source)
+        self.assertIn("饲料 -> อาหารกุ้ง", prompt)
+        self.assertNotIn("公斤 ->", prompt)
+        self.assertNotIn("大于25只 ->", prompt)
+        self.assertIn("translate 饲料 as อาหารกุ้ง", prompt)
+        messages = translator_bot._hy_mt3_chat_messages(system_prompt, [], source, False)
+        self.assertEqual(messages[-1]["content"], source)
+        self.assertIn("Preserve numbers, times, units", prompt)
+
+    def test_hy_mt3_required_shrimp_feed_term_fails_closed_when_missing(self):
+        self.assertEqual(
+            translator_bot._hy_mt3_enforce_shrimp_feed_term(
+                "饲料还有2袋", "chinese", "อาหารสัตว์เหลือ 2 ถุง"
+            ),
+            "อาหารกุ้งเหลือ 2 ถุง",
+        )
+        with self.assertRaisesRegex(RuntimeError, "missed a required farm term"):
+            translator_bot._hy_mt3_enforce_shrimp_feed_term("饲料还有2袋", "chinese", "เหลือ 2 ถุง")
+
+    def test_hy_mt3_refuses_over_context_prompt_without_generation(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        calls = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+            calls.append(url)
+            return FakeResponse(200, {"input_tokens": 1800})
+
+        session = FakeSession(fake_post)
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="local-test-token", create=True), \
+             patch.object(translator_bot.requests, "Session", return_value=session):
+            with self.assertRaisesRegex(RuntimeError, "prompt exceeds"):
+                translator_bot.call_translation_generate("Rules", [], "ข้อความสมมติยาว")
+
+        self.assertEqual(calls, ["http://127.0.0.1:51337/v1/chat/completions/input_tokens"])
+
+    def test_hy_mt3_rejects_non_loopback_before_network_call(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.HY_MT3_API_BASE_URL = "https://model.example.invalid/v1/chat/completions"
+        with patch.object(translator_bot.requests, "Session") as requests_session:
+            with self.assertRaises(RuntimeError):
+                translator_bot.call_translation_generate("system", [], "synthetic")
+        requests_session.assert_not_called()
+
+    def test_hy_mt3_signed_webhook_translates_both_directions_with_line_and_sheets_stubbed(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        results = iter(["池塘水质正常", "คุณภาพน้ำในบ่อปกติครับ", "อาหารสัตว์เหลือ 2 ถุง ถุงละ 20 กิโลกรัม ใช้ของเก่าก่อน อย่าเปิดถุงใหม่ครับ"])
+        requests_seen = []
+        replies = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+            requests_seen.append((url, headers, json, timeout))
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 100})
+            return FakeResponse(200, {"choices": [{"message": {"content": next(results)}}]})
+
+        class InlineThread:
+            def __init__(self, target, args):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                self.target(*self.args)
+
+        client = translator_bot.app.test_client()
+        session = FakeSession(fake_post)
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="local-test-token", create=True), \
+             patch.object(translator_bot.requests, "Session", return_value=session), \
+             patch.object(translator_bot.line_bot_api, "reply_message", side_effect=lambda token, messages: replies.append((token, [message.text for message in messages]))), \
+             patch.object(translator_bot.line_bot_api, "push_message") as push_message, \
+             patch.object(translator_bot, "enqueue_chat_log") as sheets_log, \
+             patch.object(translator_bot.threading, "Thread", InlineThread):
+            for text, token in (
+                ("คุณภาพน้ำในบ่อปกติ", "reply-th"),
+                ("池塘水质正常", "reply-zh"),
+                ("饲料还有2袋，每袋20公斤。先用旧的，不要开新袋。", "reply-units"),
+            ):
+                body, signature = self._signed_line_event(text, token)
+                response = client.post("/callback", data=body, headers={"X-Line-Signature": signature})
+                self.assertEqual(response.status_code, 200)
+
+        self.assertEqual([call[0] for call in requests_seen], [
+            "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
+            "http://127.0.0.1:51337/v1/chat/completions",
+            "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
+            "http://127.0.0.1:51337/v1/chat/completions",
+            "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
+            "http://127.0.0.1:51337/v1/chat/completions",
+        ])
+        self.assertEqual(replies, [
+            ("reply-th", ["池塘水质正常"]),
+            ("reply-zh", ["คุณภาพน้ำในบ่อปกติครับ"]),
+            ("reply-units", ["อาหารกุ้งเหลือ 2 ถุง ถุงละ 20 กิโลกรัม ใช้ของเก่าก่อน อย่าเปิดถุงใหม่ครับ"]),
+        ])
+        self.assertIn("natural Simplified Chinese", requests_seen[1][2]["messages"][0]["content"])
+        self.assertIn("natural Thai", requests_seen[3][2]["messages"][0]["content"])
+        self.assertNotIn("公斤 ->", requests_seen[5][2]["messages"][0]["content"])
+        self.assertIn("translate 饲料 as อาหารกุ้ง", requests_seen[5][2]["messages"][0]["content"])
+        push_message.assert_not_called()
+        self.assertEqual(sheets_log.call_count, 3)
+        self.assertEqual([call.args[2] for call in sheets_log.call_args_list], [
+            "คุณภาพน้ำในบ่อปกติ", "池塘水质正常", "饲料还有2袋，每袋20公斤。先用旧的，不要开新袋。"
+        ])
+        self.assertIn("อาหารกุ้งเหลือ 2 ถุง ถุงละ 20 กิโลกรัม", sheets_log.call_args_list[2].args[3])
+
+    def test_hy_mt3_signed_webhook_rejects_bad_signature_without_translation(self):
+        body, signature = self._signed_line_event("synthetic", "reply-invalid")
+        client = translator_bot.app.test_client()
+        with patch.object(translator_bot.requests, "Session") as model_session:
+            response = client.post("/callback", data=body, headers={"X-Line-Signature": signature + "x"})
+        self.assertEqual(response.status_code, 400)
+        model_session.assert_not_called()
+
+    def test_hy_mt3_signed_webhook_acknowledges_before_async_translation_finishes(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        body, signature = self._signed_line_event("คุณภาพน้ำในบ่อปกติ", "reply-async")
+        client = translator_bot.app.test_client()
+        pending_threads = []
+        model_calls = []
+
+        class DeferredThread:
+            def __init__(self, target, args):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                pending_threads.append(self)
+
+        def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+            model_calls.append(url)
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 100})
+            return FakeResponse(200, {"choices": [{"message": {"content": "池塘水质正常"}}]})
+
+        session = FakeSession(fake_post)
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="local-test-token", create=True), \
+             patch.object(translator_bot.requests, "Session", return_value=session), \
+             patch.object(translator_bot.line_bot_api, "reply_message") as line_reply, \
+             patch.object(translator_bot, "enqueue_chat_log") as sheets_log, \
+             patch.object(translator_bot.threading, "Thread", DeferredThread):
+            response = client.post("/callback", data=body, headers={"X-Line-Signature": signature})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(model_calls, [])
+            self.assertEqual(len(pending_threads), 1)
+            pending_threads[0].target(*pending_threads[0].args)
+
+        self.assertEqual(model_calls, [
+            "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
+            "http://127.0.0.1:51337/v1/chat/completions",
+        ])
+        line_reply.assert_called_once()
+        sheets_log.assert_called_once()
+
+    def test_hy_mt3_error_uses_safe_line_fallback_without_retry(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        calls = []
+        replies = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=None):
+            calls.append(url)
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 100})
+            return FakeResponse(503, {"error": "secret response text"})
+
+        session = FakeSession(fake_post)
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="local-test-token", create=True), \
+             patch.object(translator_bot.requests, "Session", return_value=session), \
+             patch.object(translator_bot, "reply_to_line", side_effect=lambda token, text, **kwargs: replies.append(text) or True), \
+             patch.object(translator_bot, "enqueue_chat_log"):
+            translator_bot.process_text_message("reply-test", "U123456789", "ข้อความสมมติ", "U123456789")
+
+        self.assertEqual(calls, [
+            "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
+            "http://127.0.0.1:51337/v1/chat/completions",
+        ])
+        self.assertEqual(len(replies), 1)
+        self.assertIn("ระบบแปลขัดข้องชั่วคราว", replies[0])
+        self.assertNotIn("secret response text", replies[0])
+
+    def test_hy_mt3_reads_key_from_private_runtime_file(self):
+        with TemporaryDirectory() as temp_dir:
+            key_file = Path(temp_dir) / "local-api.key"
+            key_file.write_text("local-test-token\n", encoding="utf-8")
+            translator_bot.HY_MT3_API_KEY_FILE = str(key_file)
+            self.assertEqual(translator_bot.load_hy_mt3_api_key(), "local-test-token")
+
+    def test_debug_config_names_local_provider_without_endpoint_or_key_file(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.HY_MT3_API_KEY_FILE = "/private/runtime/local.key"
+        response = translator_bot.app.test_client().get(
+            "/debug-config", headers={"X-Admin-Token": "admin-test-token"}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["TRANSLATION_PROVIDER"], "hy_mt3_local")
+        self.assertNotIn("HY_MT3_API_KEY_FILE", response.get_json())
+        self.assertNotIn("127.0.0.1", response.get_data(as_text=True))
 
     def test_log_buffer_does_not_retain_sensitive_multiline_text(self):
         from io import StringIO

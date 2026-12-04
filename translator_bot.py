@@ -9,6 +9,8 @@ import json
 import hmac
 import re
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
 from flask import Flask, request, abort
 from flask import Response
 from linebot import LineBotApi, WebhookHandler
@@ -51,6 +53,15 @@ GEMINI_API_BASE_URL = GEMINI_API_BASE_URL_OVERRIDE or (
     "https://aiplatform.googleapis.com" if GEMINI_API_PROVIDER == "vertex_express"
     else "https://generativelanguage.googleapis.com"
 )
+TRANSLATION_PROVIDER = os.environ.get("TRANSLATION_PROVIDER", "gemini").strip().lower() or "gemini"
+HY_MT3_API_BASE_URL = os.environ.get(
+    "HY_MT3_API_BASE_URL",
+    "http://127.0.0.1:51337/v1/chat/completions",
+).strip()
+HY_MT3_API_KEY_FILE = os.environ.get("HY_MT3_API_KEY_FILE", "").strip()
+HY_MT3_CONTEXT_TOKENS = 2048
+HY_MT3_MAX_OUTPUT_TOKENS = 256
+HY_MT3_CONTEXT_RESERVE_TOKENS = 64
 ALLOWED_USER_ID = os.environ.get("ALLOWED_USER_ID", "").strip()
 GAS_WEBAPP_URL = os.environ.get("GAS_WEBAPP_URL", "").strip()
 ADMIN_LOG_TOKEN = os.environ.get("ADMIN_LOG_TOKEN", "").strip()
@@ -71,7 +82,7 @@ else:
     line_bot_api = LineBotApi(CHANNEL_ACCESS_TOKEN or "dummy_channel_access_token")
     handler = WebhookHandler(CHANNEL_SECRET or "dummy_channel_secret")
 
-if not GEMINI_API_KEY:
+if TRANSLATION_PROVIDER == "gemini" and not GEMINI_API_KEY:
     print("⚠️ Warning: GEMINI_API_KEY is not set yet!")
 
 # ============================================================
@@ -299,6 +310,257 @@ def call_gemini_generate(system_prompt: str, history: list, user_text: str) -> s
         raise RuntimeError(last_error)
 
     raise RuntimeError(last_error)
+
+
+def load_hy_mt3_api_key() -> str:
+    if not HY_MT3_API_KEY_FILE:
+        raise RuntimeError("Local Hy-MT3 credentials are unavailable")
+    key_path = Path(HY_MT3_API_KEY_FILE)
+    if not key_path.is_absolute():
+        raise RuntimeError("Local Hy-MT3 credentials are unavailable")
+    try:
+        token = key_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        raise RuntimeError("Local Hy-MT3 credentials are unavailable") from None
+    if not token or any(character.isspace() for character in token):
+        raise RuntimeError("Local Hy-MT3 credentials are unavailable")
+    return token
+
+
+def _hy_mt3_local_endpoint() -> str:
+    parsed = urlsplit(HY_MT3_API_BASE_URL)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise RuntimeError("Local Hy-MT3 endpoint must use the configured loopback URL") from None
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or port is None
+        or parsed.username
+        or parsed.password
+        or parsed.path != "/v1/chat/completions"
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise RuntimeError("Local Hy-MT3 endpoint must use the configured loopback URL")
+    return HY_MT3_API_BASE_URL
+
+
+def _hy_mt3_detect_target(user_text: str) -> tuple[str, str]:
+    thai_count = sum(0x0E00 <= ord(character) <= 0x0E7F for character in user_text)
+    han_ranges = (
+        (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
+        (0x20000, 0x2A6DF), (0x2A700, 0x2B73F), (0x2B740, 0x2B81F),
+        (0x2B820, 0x2CEAF), (0x2CEB0, 0x2EBEF), (0x2F800, 0x2FA1F),
+        (0x30000, 0x3134F), (0x31350, 0x323AF),
+    )
+    han_count = sum(any(start <= ord(character) <= end for start, end in han_ranges) for character in user_text)
+    if not thai_count and not han_count:
+        raise RuntimeError("Local Hy-MT3 source language is unsupported")
+    if thai_count == han_count:
+        raise RuntimeError("Local Hy-MT3 source language is ambiguous")
+    if thai_count > han_count:
+        return "Simplified Chinese", "thai"
+    return "Thai", "chinese"
+
+
+def _hy_mt3_glossary_note_free(value: str) -> str:
+    def strip_note(match):
+        note = match.group(2)
+        if re.search(r"[\u0e00-\u0e7f\u3400-\u9fff\uf900-\ufaff]", note) or re.search(r"\s", note):
+            return match.group(1).rstrip()
+        return match.group(0)
+
+    return re.sub(r"^(.*)\s*\(([^()]*)\)\s*$", strip_note, value.strip())
+
+
+def _hy_mt3_term_matches(term: str, user_text: str) -> bool:
+    parts = re.split(r"(\[[^\]]+\])", term.strip())
+    pattern = "".join(r"\S+" if part.startswith("[") and part.endswith("]") else re.escape(part) for part in parts)
+    return bool(pattern and re.search(pattern, user_text))
+
+
+def _hy_mt3_glossary_terms(side: str) -> list:
+    terms = [term.strip() for term in side.split("/")]
+    units = {
+        "只", "公斤", "千克", "克", "吨", "包", "袋", "斤", "毫升", "升", "米", "厘米", "英寸",
+        "ตัว", "กก", "กก.", "กิโลกรัม", "กรัม", "ตัน", "ถุง", "แพ็ค", "ลิตร", "มล", "เมตร", "นิ้ว",
+        "kg", "g", "mg", "ml", "l", "mm", "cm", "‰", "°c",
+    }
+    if len(terms) > 1 and all(
+        not re.search(r"\d", term)
+        and re.sub(r"[^\w\u0e00-\u0e7f\u3400-\u9fff\uf900-\ufaff]+", "", term).lower() not in units
+        for term in terms
+    ):
+        return terms
+    return [side.strip()]
+
+
+def _hy_mt3_relevant_glossary(system_prompt: str, user_text: str, source_language: str) -> list:
+    glossary_match = re.search(r"<glossary>\s*\n(.*?)\n</glossary>", system_prompt, re.DOTALL)
+    if not glossary_match:
+        return []
+    relevant = []
+    for line in glossary_match.group(1).splitlines():
+        if "=" not in line:
+            continue
+        thai_terms, chinese_terms = (part.strip() for part in line.split("=", 1))
+        thai_terms = _hy_mt3_glossary_note_free(thai_terms)
+        chinese_terms = _hy_mt3_glossary_note_free(chinese_terms)
+        source_terms, target_terms = (
+            (thai_terms, chinese_terms) if source_language == "thai" else (chinese_terms, thai_terms)
+        )
+        sources = _hy_mt3_glossary_terms(source_terms)
+        targets = _hy_mt3_glossary_terms(target_terms)
+        for index, source_term in enumerate(sources):
+            if _hy_mt3_term_matches(source_term, user_text):
+                target_term = targets[index] if len(targets) == len(sources) and index < len(targets) else target_terms
+                relevant.append(f"{source_term} -> {target_term}")
+    return relevant
+
+
+def _hy_mt3_compact_prompt(system_prompt: str, user_text: str, mode: str = "translate") -> str:
+    if mode == "explain":
+        instructions = (
+            "Briefly explain the topic in natural Simplified Chinese for shrimp-farm operations. "
+            "Return only a concise explanation. Preserve numbers, units, times, names, pond identifiers and line breaks."
+        )
+        source_language = "thai" if any(0x0E00 <= ord(character) <= 0x0E7F for character in user_text) else None
+    else:
+        target, source_language = _hy_mt3_detect_target(user_text)
+        instructions = (
+            f"Translate into natural {target}. Return only the translation. "
+            "Preserve numbers, times, units, names, pond identifiers, line breaks and negation."
+        )
+        has_thai = any(0x0E00 <= ord(character) <= 0x0E7F for character in user_text)
+        han_ranges = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x323AF))
+        has_han = any(any(start <= ord(character) <= end for start, end in han_ranges) for character in user_text)
+        if has_thai and has_han:
+            instructions += f" This mixed Thai/Chinese text follows its dominant script; translate both languages into {target}."
+        if target == "Thai":
+            instructions += " Use ผม for 我 and Thai polite particles naturally, without filler."
+            if "饲料" in user_text:
+                instructions += " In this shrimp-farm context, translate 饲料 as อาหารกุ้ง."
+
+    matched_terms = _hy_mt3_relevant_glossary(system_prompt, user_text, source_language) if source_language else []
+    if matched_terms:
+        instructions += " Apply only these matching glossary terms without explaining them: " + "; ".join(matched_terms) + "."
+    return instructions
+
+
+def _hy_mt3_enforce_shrimp_feed_term(user_text: str, source_language: str, translation: str) -> str:
+    if source_language != "chinese" or "饲料" not in user_text or "อาหารกุ้ง" in translation:
+        return translation
+    if "อาหารสัตว์" in translation:
+        print("event=local_model status=glossary_term_normalized")
+        return translation.replace("อาหารสัตว์", "อาหารกุ้ง")
+    print("event=local_model status=failed category=required_term")
+    raise RuntimeError("Local Hy-MT3 translation missed a required farm term")
+
+
+def _hy_mt3_chat_messages(system_prompt: str, history: list, user_text: str, include_history: bool, mode: str = "translate") -> list:
+    messages = [{"role": "system", "content": _hy_mt3_compact_prompt(system_prompt, user_text, mode)}]
+    if include_history:
+        for item in history[-2:]:
+            role = "assistant" if item.get("role") == "model" else item.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            parts = item.get("parts", [])
+            content = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+            if content:
+                messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_text})
+    return messages
+
+
+def _hy_mt3_input_tokens_url(endpoint: str) -> str:
+    parsed = urlsplit(endpoint)
+    return parsed._replace(path=parsed.path + "/input_tokens", query="", fragment="").geturl()
+
+
+def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate") -> str:
+    endpoint = _hy_mt3_local_endpoint()
+    token = load_hy_mt3_api_key()
+    session = requests.Session()
+    session.trust_env = False
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    try:
+        candidates = [
+            _hy_mt3_chat_messages(system_prompt, history, user_text, include_history=True, mode=mode),
+            _hy_mt3_chat_messages(system_prompt, history, user_text, include_history=False, mode=mode),
+        ]
+        if candidates[0] == candidates[1]:
+            candidates.pop(0)
+        input_token_url = _hy_mt3_input_tokens_url(endpoint)
+        input_tokens = None
+        for messages in candidates:
+            try:
+                count_response = session.post(
+                    input_token_url,
+                    headers=headers,
+                    json={"messages": messages},
+                    timeout=(2, 10),
+                    allow_redirects=False,
+                )
+                count_data = count_response.json() if count_response.status_code == 200 else {}
+                input_tokens = count_data.get("input_tokens")
+            except (requests.RequestException, AttributeError, TypeError, ValueError):
+                print("event=local_model status=failed category=token_count")
+                raise RuntimeError("Local Hy-MT3 context check failed") from None
+            if not isinstance(input_tokens, int) or input_tokens < 0:
+                print("event=local_model status=failed category=token_count")
+                raise RuntimeError("Local Hy-MT3 context check failed")
+            token_budget = HY_MT3_CONTEXT_TOKENS - HY_MT3_MAX_OUTPUT_TOKENS - HY_MT3_CONTEXT_RESERVE_TOKENS
+            if input_tokens <= token_budget:
+                break
+        else:
+            print("event=local_model status=failed category=context_limit")
+            raise RuntimeError("Local Hy-MT3 prompt exceeds the configured context")
+
+        response = session.post(
+            endpoint,
+            headers=headers,
+            json={
+                "messages": messages,
+                "temperature": 0.7,
+                "top_p": 0.6,
+                "top_k": 20,
+                "repeat_penalty": 1.05,
+                "seed": 27,
+                "max_tokens": HY_MT3_MAX_OUTPUT_TOKENS,
+            },
+            timeout=(2, 40),
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        print("event=local_model status=failed category=network")
+        raise RuntimeError("Local Hy-MT3 request failed") from None
+    finally:
+        session.close()
+    if response.status_code != 200:
+        print(f"event=local_model status=failed category=http_{response.status_code}")
+        raise RuntimeError("Local Hy-MT3 request failed")
+    try:
+        choices = response.json().get("choices") or []
+        result = choices[0].get("message", {}).get("content", "").strip() if choices else ""
+    except (AttributeError, IndexError, TypeError, ValueError):
+        result = ""
+    if not result:
+        print("event=local_model status=failed category=empty_response")
+        raise RuntimeError("Local Hy-MT3 returned no translation")
+    if mode == "translate":
+        _, source_language = _hy_mt3_detect_target(user_text)
+        result = _hy_mt3_enforce_shrimp_feed_term(user_text, source_language, result)
+    return result
+
+
+def call_translation_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate") -> str:
+    if TRANSLATION_PROVIDER == "gemini":
+        return call_gemini_generate(system_prompt, history, user_text)
+    if TRANSLATION_PROVIDER == "hy_mt3_local":
+        return call_hy_mt3_generate(system_prompt, history, user_text, mode=mode)
+    raise RuntimeError("Configured translation provider is unavailable")
 
 
 def _get_or_update_session(store: dict, user_id: str, prompt: str, current_glossary_ts: float, prompt_version: str = None) -> tuple[str, list]:
@@ -565,7 +827,9 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
         else:
             system_prompt, history_snapshot = get_translate_session(session_key)
 
-        translated_text = call_gemini_generate(system_prompt, history_snapshot, query_text)
+        translated_text = call_translation_generate(
+            system_prompt, history_snapshot, query_text, mode="explain" if is_explain_mode else "translate"
+        )
         append_session_turn(target_store, session_key, query_text, translated_text)
         delivered = reply_to_line(reply_token, translated_text, target_id=target)
         if delivered:
@@ -850,6 +1114,7 @@ def debug_config():
     require_admin_token()
     return {
         "PROMPT_VERSION": TRANSLATE_PROMPT_VERSION,
+        "TRANSLATION_PROVIDER": TRANSLATION_PROVIDER,
         "GEMINI_API_PROVIDER": GEMINI_API_PROVIDER,
         "GEMINI_MODEL": GEMINI_MODEL,
         "GEMINI_FALLBACK_MODEL": GEMINI_FALLBACK_MODEL,
