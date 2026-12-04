@@ -9,6 +9,7 @@ import json
 import hmac
 import re
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib3.util import Timeout
@@ -760,13 +761,51 @@ class HyMT3VerificationError(RuntimeError):
     pass
 
 
+_CHINESE_DIGITS = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
+_THAI_DIGITS = dict(zip(("ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"), range(10)))
+_THAI_DIGIT_PATTERN = "|".join(_THAI_DIGITS)
+_THAI_NUMBER_PATTERN = rf"(?:(?:ยี่|{_THAI_DIGIT_PATTERN})?สิบ(?:เอ็ด|{_THAI_DIGIT_PATTERN})?|{_THAI_DIGIT_PATTERN})"
+
+
+def _hy_mt3_confident_numbers(text, language):
+    numbers = Counter(Decimal(number.replace(",", "")) for number in
+                      re.findall(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text))
+    if language == "chinese":
+        digit = "".join(_CHINESE_DIGITS)
+        pattern = rf"(?<![{digit}十百千万億亿点])([{digit}]?十[{digit}]?|[{digit}])(?=\s*(?:号|袋|公斤|千克|克|元|点|度|只|个|分钟|小时))"
+        for value in re.findall(pattern, text):
+            if "十" in value:
+                tens, ones = value.split("十")
+                numbers[10 * _CHINESE_DIGITS.get(tens, 1) + _CHINESE_DIGITS.get(ones, 0)] += 1
+            else:
+                numbers[_CHINESE_DIGITS[value]] += 1
+    else:
+        pattern = rf"(?:บ่อ(?:ที่|หมายเลข)?|หมายเลข)\s*({_THAI_NUMBER_PATTERN})|({_THAI_NUMBER_PATTERN})(?=\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง))"
+        for match in re.finditer(pattern, text):
+            if not match[1] and text[:match.start()].rstrip().endswith(("สิบ", "ร้อย", "พัน", "หมื่น", "แสน", "ล้าน")):
+                continue
+            value = match[1] or match[2]
+            if "สิบ" in value:
+                tens, ones = value.split("สิบ")
+                tens = 2 if tens == "ยี่" else _THAI_DIGITS.get(tens, 1)
+                ones = 1 if ones == "เอ็ด" else _THAI_DIGITS.get(ones, 0)
+                numbers[10 * tens + ones] += 1
+            else:
+                numbers[_THAI_DIGITS[value]] += 1
+    return numbers
+
+
 def _hy_mt3_translation_checks(source, translation):
     try:
-        if _hy_mt3_detect_target(source)[1] == _hy_mt3_detect_target(translation)[1]:
+        source_language = _hy_mt3_detect_target(source)[1]
+        translation_language = _hy_mt3_detect_target(translation)[1]
+        if source_language == translation_language:
             return False
     except RuntimeError:
         return False
-    if Counter(int(n) for n in re.findall(r"\d+", source)) != Counter(int(n) for n in re.findall(r"\d+", translation)):
+    source_numbers = _hy_mt3_confident_numbers(source, source_language)
+    translated_numbers = _hy_mt3_confident_numbers(translation, translation_language)
+    if sum(source_numbers.values()) == sum(translated_numbers.values()) and source_numbers != translated_numbers:
         return False
     for label in re.findall(r"(?<![A-Za-z0-9])(?:No\.?[ \t]*[0-9]+|AI|[A-Z][0-9]{1,5})(?![A-Za-z0-9])", source):
         if not re.search(r"(?<![A-Za-z0-9])" + re.escape(label) + r"(?![A-Za-z0-9])", translation):
