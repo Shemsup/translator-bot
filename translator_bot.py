@@ -859,6 +859,8 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
 # 📝 ระบบสะสมและบันทึก Chat Log ลง Google Sheet (Async Batched Queue)
 # ============================================================
 chat_log_queue = deque()
+local_chat_log_flush_lock = threading.Lock()
+local_chat_log_unconfirmed_count = 0
 chat_log_lock = threading.Lock()
 CHAT_LOG_BATCH_SIZE = 5
 CHAT_LOG_FLUSH_INTERVAL = 30.0  # ตรวจสอบและส่งทุก 30 วินาที
@@ -882,7 +884,52 @@ def enqueue_chat_log(user_id: str, target_id: str, raw_text: str, translated_tex
     if q_len >= CHAT_LOG_BATCH_SIZE:
         threading.Thread(target=flush_chat_logs, daemon=True).start()
 
+def flush_local_chat_logs():
+    global local_chat_log_unconfirmed_count
+
+    if not GAS_WEBAPP_URL or not local_chat_log_flush_lock.acquire(blocking=False):
+        return
+    try:
+        for _ in range(CHAT_LOG_BATCH_SIZE):
+            with chat_log_lock:
+                if not chat_log_queue:
+                    return
+                entry = chat_log_queue.popleft()
+
+            confirmed = False
+            try:
+                # One entry lets the legacy count acknowledge exactly this request.
+                # Disable redirects that could replay a POST; only follow Apps Script's
+                # result redirect as a separate, read-only Google request.
+                response = requests.post(
+                    GAS_WEBAPP_URL, json={"action": "log_chat", "entries": [entry]},
+                    timeout=15, allow_redirects=False,
+                )
+                if response.status_code in (301, 302, 303):
+                    target = urlsplit(response.headers.get("Location", ""))
+                    if target.scheme != "https" or target.netloc != "script.googleusercontent.com":
+                        raise ValueError("Unexpected Apps Script result redirect")
+                    response = requests.get(target.geturl(), timeout=15, allow_redirects=False)
+                if response.status_code == 200:
+                    result = response.json()
+                    confirmed = (result.get("status") == "success" and
+                                 type(result.get("count")) is int and result["count"] == 1)
+            except Exception:
+                pass  # Delivery is uncertain, so do not replay it on this contract.
+
+            if confirmed:
+                print("event=sheets status=chat_log_saved count=1")
+            else:
+                local_chat_log_unconfirmed_count += 1
+                print(f"event=sheets status=chat_log_unconfirmed total={local_chat_log_unconfirmed_count}")
+    finally:
+        local_chat_log_flush_lock.release()
+
+
 def flush_chat_logs():
+    if TRANSLATION_PROVIDER == "hy_mt3_local":
+        flush_local_chat_logs()
+        return
     with chat_log_lock:
         if not chat_log_queue:
             return

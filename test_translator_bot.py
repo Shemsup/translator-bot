@@ -1,9 +1,13 @@
 import base64
+import contextlib
+import io
 import hashlib
 import hmac
 import json
 import os
 import socket
+import subprocess
+import sys
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -659,6 +663,75 @@ class TranslatorBotTest(unittest.TestCase):
             key_file.write_text("local-test-token\n", encoding="utf-8")
             translator_bot.HY_MT3_API_KEY_FILE = str(key_file)
             self.assertEqual(translator_bot.load_hy_mt3_api_key(), "local-test-token")
+
+    def test_local_chat_log_acknowledges_each_row_and_does_not_replay_ambiguous_writes(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        fixture_text = "synthetic-private-payload"
+        responses = [
+            FakeResponse(200, {"status": "success", "count": 1}),
+            FakeResponse(200, {"status": "error", "count": 0}),
+            FakeResponse(200, {"status": "success", "count": 0}),
+            FakeResponse(200, {"status": "success"}),
+            TimeoutError("synthetic-private-error"),
+        ]
+        with patch.object(translator_bot, "GAS_WEBAPP_URL", "https://example.invalid/exec"), \
+             patch.object(translator_bot, "local_chat_log_unconfirmed_count", 0), \
+             patch.object(translator_bot.requests, "post", side_effect=responses) as send, \
+             patch.object(translator_bot.threading, "Thread"), contextlib.redirect_stdout(io.StringIO()) as output:
+            for index in range(len(responses)):
+                translator_bot.enqueue_chat_log("synthetic-user", "synthetic-group", f"{fixture_text}-{index}", "fixture")
+            translator_bot.flush_chat_logs()
+            translator_bot.flush_chat_logs()
+            self.assertEqual(translator_bot.local_chat_log_unconfirmed_count, 4)
+            self.assertEqual(len(translator_bot.chat_log_queue), 0)
+            self.assertEqual(send.call_count, 5)
+            for index, call in enumerate(send.call_args_list):
+                entries = call.kwargs["json"]["entries"]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["raw_text"], f"{fixture_text}-{index}")
+                self.assertFalse(call.kwargs["allow_redirects"])
+            log = output.getvalue()
+            self.assertEqual(log.count("status=chat_log_saved count=1"), 1)
+            self.assertEqual(log.count("status=chat_log_unconfirmed"), 4)
+            self.assertNotIn(fixture_text, log)
+            self.assertNotIn("synthetic-private-error", log)
+
+    def test_local_chat_log_redirect_fetches_only_the_acknowledgement(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        redirect = FakeResponse(302, None)
+        redirect.headers = {"Location": "https://script.googleusercontent.com/macros/echo?fixture=1"}
+        ack = FakeResponse(200, {"status": "success", "count": 1})
+        with patch.object(translator_bot, "GAS_WEBAPP_URL", "https://example.invalid/exec"), \
+             patch.object(translator_bot.requests, "post", return_value=redirect) as send, \
+             patch.object(translator_bot.requests, "get", return_value=ack) as read, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            translator_bot.enqueue_chat_log("fixture", "fixture", "fixture", "fixture")
+            translator_bot.flush_chat_logs()
+        send.assert_called_once()
+        read.assert_called_once_with(redirect.headers["Location"], timeout=15, allow_redirects=False)
+        self.assertIn("status=chat_log_saved count=1", output.getvalue())
+
+    def test_local_chat_log_worker_restart_does_not_replay_uncertain_rows(self):
+        env = dict(os.environ, DISABLE_BACKGROUND_WORKERS="1", TRANSLATION_PROVIDER="hy_mt3_local",
+                   GAS_WEBAPP_URL="https://example.invalid/exec", CHANNEL_ACCESS_TOKEN="fixture",
+                   CHANNEL_SECRET="fixture", PYTHONDONTWRITEBYTECODE="1")
+        prefix = """
+from unittest.mock import patch
+import translator_bot as bot
+with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as send:
+"""
+        first = prefix + """
+    bot.enqueue_chat_log('fixture', 'fixture', 'fixture', 'fixture')
+    bot.flush_chat_logs()
+    assert send.call_count == 1 and bot.local_chat_log_unconfirmed_count == 1
+"""
+        after_restart = prefix + """
+    bot.flush_chat_logs()
+    assert send.call_count == 0 and not bot.chat_log_queue
+"""
+        for probe in (first, after_restart):
+            subprocess.run([sys.executable, "-c", probe], env=env,
+                           capture_output=True, check=True, timeout=5)
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
