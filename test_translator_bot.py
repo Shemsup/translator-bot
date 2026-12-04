@@ -838,6 +838,10 @@ class TranslatorBotTest(unittest.TestCase):
         message = SimpleNamespace(text=source, mention=SimpleNamespace(mentees=mentees))
         self.assertEqual(translator_bot.clean_mentions(message),
                          "📦 No 3 / AI\n工厂已完成 ，请确认颜色")
+        mixed = SimpleNamespace(text=source + "\n@" + "ก" * 40 + " 请批准", mention=message.mention)
+        cleaned = translator_bot.clean_mentions(mixed)
+        self.assertEqual(cleaned, "📦 No 3 / AI\n工厂已完成 ，请确认颜色\n请批准")
+        self.assertEqual(translator_bot._hy_mt3_detect_target(cleaned), ("Thai", "chinese"))
 
     def test_local_model_rejects_truncation_before_restoring_confirmation(self):
         def fake_post(url, **_kwargs):
