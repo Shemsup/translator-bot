@@ -449,7 +449,13 @@ def _hy_mt3_compact_prompt(system_prompt: str, user_text: str, mode: str = "tran
         if has_thai and has_han:
             instructions += f" This mixed Thai/Chinese text follows its dominant script; translate both languages into {target}."
         if target == "Thai":
-            instructions += " Use ผม for 我 and Thai polite particles naturally, without filler."
+            instructions += (
+                " Write natural Thai as farm teammates would speak. Use spaces between phrases, not between words. "
+                "Keep a short instruction on one line. For several steps, preserve existing list items and use "
+                "a new line for a separate time, step or condition when useful. Keep a condition together with "
+                "its instruction and any prohibition. Do not split at every comma. Preserve the speaker "
+                "(ผม for 我) and do not add meaning, filler or repeated polite particles."
+            )
             if "饲料" in user_text:
                 instructions += " In this shrimp-farm context, translate 饲料 as อาหารกุ้ง."
 
@@ -727,9 +733,17 @@ def clean_mentions(event_message) -> str:
         except Exception:
             print("event=message status=mention_cleanup_failed")
             
+    if TRANSLATION_PROVIDER == "hy_mt3_local":
+        try:
+            target, _ = _hy_mt3_detect_target(text)
+        except RuntimeError:
+            target = None
+        if target == "Thai":
+            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            return "\n".join(" ".join(re.sub(r"(?:^|\s)@[^\s]+", " ", line).split()) for line in lines).strip()
+
     text = re.sub(r'(?:^|\s)@[^\s]+', ' ', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text
+    return re.sub(r'\s+', ' ', text).strip()
 
 # ============================================================
 # ตัวหลักประมวลผลข้อความแปลภาษา (Text Mode)
