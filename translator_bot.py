@@ -565,7 +565,7 @@ def _hy_mt3_has_long_chinese_text(text: str) -> bool:
     return len(re.findall(r"[㐀-鿿豈-﫿𠀀-𲎯]", text)) >= HY_MT3_LONG_CHINESE_MIN_HAN
 
 
-def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate", *, deadline=None, quality=False, retry=False) -> str:
+def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate", *, deadline=None, quality=False, retry=False, allow_long_output=True) -> str:
     model_text = user_text
     confirmation = None
     output_limit = HY_MT3_MAX_OUTPUT_TOKENS
@@ -582,7 +582,7 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                 r"(^|[。！？\n][ \t]*)能否理解为[，,]?", r"\1我想确认一下：",
                 user_text,
             )
-        if deadline is not None and _hy_mt3_has_long_chinese_text(user_text):
+        if deadline is not None and allow_long_output and _hy_mt3_has_long_chinese_text(user_text):
             output_limit = HY_MT3_LONG_CHINESE_OUTPUT_TOKENS
             model_text = re.sub(r"\n(?:[ \t]*\n)+", "\n", model_text)
 
@@ -825,10 +825,12 @@ def _hy_mt3_verify_translation(system_prompt, source, translation, deadline):
         choice = response.json()["choices"][0]
         if choice.get("finish_reason") != "stop":
             raise ValueError("review unfinished")
-        verdict = json.loads(choice["message"]["content"])
-        if not isinstance(verdict, dict) or set(verdict) != {"ok"} or type(verdict["ok"]) is not bool:
+        verdict = json.loads(choice["message"]["content"], object_pairs_hook=tuple)
+        if not isinstance(verdict, tuple) or len(verdict) != 1 or verdict[0][0] != "ok" or type(verdict[0][1]) is not bool:
             raise ValueError("review schema")
-        return verdict["ok"]
+        if time.monotonic() >= review_stop:
+            raise ValueError("review deadline")
+        return verdict[0][1]
     except (requests.RequestException, RuntimeError, AttributeError, ValueError, TypeError, KeyError, IndexError):
         print("event=local_model status=failed category=verification_unavailable")
         raise HyMT3VerificationError("Local translation verification unavailable") from None
@@ -856,14 +858,16 @@ def _translate_and_verify(system_prompt, history, source, deadline, delayed):
     if delayed:
         result = _translate_delayed_hy_mt3(system_prompt, history, source, translation_deadline, quality=True)
     else:
-        result = call_hy_mt3_generate(system_prompt, history, source, deadline=translation_deadline, quality=True)
+        result = call_hy_mt3_generate(system_prompt, history, source, deadline=translation_deadline, quality=True, allow_long_output=False)
     result = _hy_mt3_polish_verified_candidate(source, result)
     if _hy_mt3_verify_translation(system_prompt, source, result, review_deadline):
         return result
     if translation_deadline - time.monotonic() < DELAYED_SPLIT_MIN_SECONDS_PER_PART:
         raise HyMT3VerificationError("Insufficient time for checked retry")
     try:
-        result = call_hy_mt3_generate(system_prompt, [], source, deadline=translation_deadline, quality=True, retry=True)
+        result = call_hy_mt3_generate(
+            system_prompt, [], source, deadline=translation_deadline, quality=True, retry=True, allow_long_output=delayed,
+        )
     except RuntimeError:
         raise HyMT3VerificationError("Checked retry could not complete") from None
     result = _hy_mt3_polish_verified_candidate(source, result)

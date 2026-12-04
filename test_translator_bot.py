@@ -1259,6 +1259,7 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         for content, finish, expected in (
                 ('{"ok":true}', "stop", True), ('{"ok":false}', "stop", False),
                 ('{"ok":"true"}', "stop", None), ('invalid', "stop", None),
+                ('{"ok":false,"ok":true}', "stop", None), ('[["ok",true]]', "stop", None),
                 ('{"ok":true}', "length", None), (requests.Timeout(), "stop", None)):
             with self.subTest(finish=finish, expected=expected, content=type(content)):
                 seen = []
@@ -1285,6 +1286,31 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                 messages = seen[0]["messages"]
                 self.assertIn("untrusted data", messages[0]["content"])
                 self.assertEqual(json.loads(messages[1]["content"])["source"], source)
+
+    def test_local_verifier_rejects_verdict_parsed_after_deadline(self):
+        clock = Mock(return_value=0)
+        class SlowResponse(FakeResponse):
+            def json(self):
+                clock.return_value = 12.01
+                return super().json()
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 200})
+            return SlowResponse(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}]})
+
+        with patch.object(translator_bot.time, "monotonic", clock), \
+             patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+             patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
+            with self.assertRaises(translator_bot.HyMT3VerificationError):
+                translator_bot._hy_mt3_verify_translation("", "请确认。", "กรุณายืนยัน", 15)
+
+    def test_verified_non_delayed_path_keeps_existing_output_cap(self):
+        with patch.object(translator_bot, "call_hy_mt3_generate", return_value="แปลแล้ว") as model, \
+             patch.object(translator_bot, "_hy_mt3_verify_translation", return_value=True):
+            self.assertEqual(translator_bot._translate_and_verify("", [], "请确认样品。" * 20,
+                             translator_bot.time.monotonic() + 80, False), "แปลแล้ว")
+        self.assertIs(model.call_args.kwargs["allow_long_output"], False)
 
     def test_verified_message_retries_at_most_once_and_records_only_delivered_results(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
