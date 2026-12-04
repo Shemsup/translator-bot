@@ -680,8 +680,17 @@ def _hy_mt3_split_chinese_message(text: str):
     closing = dict(zip("（(【[「『“‘", "）)】]」』”’"))
     expected = []
     boundaries = []
-    for match in re.finditer(r"[（(【\[「『“‘）)】\]」』”’。！？!?]|\n+", text):
+    for match in re.finditer(r'\\.|["（(【\[「『“‘）)】\]」』”’。！？!?]|\n+', text):
         token = match[0]
+        if token.startswith("\\"):
+            continue
+        if expected and expected[-1] == '"':
+            if token == '"':
+                expected.pop()
+            continue
+        if token == '"':
+            expected.append(token)
+            continue
         if token in closing:
             expected.append(closing[token])
         elif token in closing.values():
@@ -702,7 +711,7 @@ def _hy_mt3_split_chinese_message(text: str):
         except RuntimeError:
             continue
         left, right = parts
-        right_clause = right.lstrip(" \t（(【[「『“‘\"'")
+        right_clause = re.sub(r"""^[\s（(【\[「『“‘"']+""", "", right)
         if re.match(r"(?:否则|反之|不然|若不|上述|如上|前者|后者|该条件|(?:在)?这种情况)", right_clause):
             continue
         if all(re.search(r"通过|合格", part) for part in (left, right)):
