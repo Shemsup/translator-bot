@@ -450,13 +450,10 @@ def _hy_mt3_compact_prompt(system_prompt: str, user_text: str, mode: str = "tran
             instructions += f" This mixed Thai/Chinese text follows its dominant script; translate both languages into {target}."
         if target == "Thai":
             instructions += (
-                " Write natural Thai as farm teammates would speak. Use spaces between phrases, not between words. "
-                "Keep a short instruction on one line. For several steps, preserve existing list items and use "
-                "a new line for a separate time, step or condition when useful. Keep a condition together with "
-                "its instruction and any prohibition. Do not split at every comma. Preserve the speaker "
-                "(ผม for 我) and do not add meaning, filler or repeated polite particles. "
-                "Keep each clause's action and polarity separate. For example: 先关灯 means ปิดไฟก่อน; "
-                "先不要开门 means ยังไม่ต้องเปิดประตู. Apply negation only to its own verb. Use บ่อ for a farm pond."
+                " Write Thai as farm teammates speak, with natural phrase spacing. "
+                "Use ผม for 我 and Thai polite particles naturally, without filler. "
+                "Keep lists and apply negation only to its own verb: 先不要 means ยังไม่ต้อง. "
+                "Use บ่อ for a farm pond."
             )
             if "饲料" in user_text:
                 instructions += " In this shrimp-farm context, translate 饲料 as อาหารกุ้ง."
@@ -509,7 +506,7 @@ def _hy_mt3_chinese_condition_polarities(source: str) -> list:
 def _hy_mt3_thai_layout(source: str, translation: str) -> str:
     source_polarity = _hy_mt3_chinese_condition_polarities(source)
     thai_pair = list(re.finditer(
-        r"(?:^|[ \t]+)(?P<clause>(?:(?:แล้ว|แต่)[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?:[ \t]*การตรวจ)?(?=$|[ \t.,!?。！？(（]|ก็)(?![ \t]*ไป))",
+        r"(?:^|[ \t]+)(?P<clause>(?:(?:แล้ว|แต่)[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?:[ \t]*การตรวจ)?(?=$|[ \t.,!?。！？(（]|ก็|ค่าใช้จ่าย)(?![ \t]*ไป))",
         translation, re.MULTILINE,
     ))
     if len(source_polarity) == len(thai_pair) == 2:
@@ -631,10 +628,10 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                     r"(?:ไหม|มั้ย)(?:ครับ)?[?？]?$", result,
                 )
                 if closing_question:
-                    result = result[:closing_question.start()] + "ผมเข้าใจถูกไหม?"
+                    result = result[:closing_question.start()] + "ผมเข้าใจถูกไหมครับ?"
                 elif not re.search(r"(?:เข้าใจ|ตีความ|สรุป|ทวน)[^\n?？]{0,35}(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)[^\n]*$", result):
                     separator = "\n\n" if confirmation["separator"].count("\n") >= 2 else " "
-                    result += separator + "ผมเข้าใจถูกไหม?"
+                    result += separator + "ผมเข้าใจถูกไหมครับ?"
     return result
 
 

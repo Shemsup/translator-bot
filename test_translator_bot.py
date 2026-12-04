@@ -765,8 +765,8 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertEqual(translator_bot.clean_mentions(with_thai_mention), "1. 测水温\n2. 不要喂")
         self.assertEqual(translator_bot.clean_mentions(with_chinese_mention), "วัดน้ำ งดให้อาหาร")
         prompt = translator_bot._hy_mt3_compact_prompt("", chinese.text)
-        self.assertIn("Keep a short instruction on one line", prompt)
-        self.assertIn("condition together with", prompt)
+        self.assertIn("Keep lists", prompt)
+        self.assertIn("Thai polite particles naturally", prompt)
         self.assertIn("ยังไม่ต้อง", prompt)
         self.assertIn("negation only to its own verb", prompt)
         self.assertNotIn("ยังไม่ต้อง", translator_bot._hy_mt3_compact_prompt("", thai.text))
@@ -833,6 +833,11 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertEqual(
             translator_bot._hy_mt3_thai_layout(annotated.replace("那么", ""), annotated_answer), annotated_answer,
         )
+        unspaced = "ตรวจสินค้าก่อน ถ้าตรวจผ่านค่าใช้จ่ายฝ่ายรับจ่าย แต่ถ้าตรวจไม่ผ่าน (พบสารตกค้าง) ฝ่ายขายจ่าย"
+        self.assertEqual(
+            translator_bot._hy_mt3_thai_layout(annotated, unspaced),
+            unspaced.replace(" ถ้าตรวจผ่าน", "\nถ้าตรวจผ่าน").replace(" แต่ถ้า", "\nแต่ถ้า"),
+        )
         question = "คุณเข้าใจที่ผมพูดไหม?"
         self.assertEqual(translator_bot._hy_mt3_thai_layout("你听明白了吗？", question), question)
 
@@ -852,7 +857,7 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                 source = "我大概明白了\n\n能否理解为，通过的话由收货方支付，不通过（发现残留物）那么由供货方支付"
                 result = translator_bot.call_hy_mt3_generate("", [], source + sep + "可以这样理解么？")
                 self.assertEqual(result, "ขอทวนหน่อย\nถ้าผ่าน ผู้รับจ่าย\nแต่ถ้าไม่ผ่าน (พบสารตกค้าง) ผู้ส่งจ่าย"
-                                 + expected_sep + "ผมเข้าใจถูกไหม?")
+                                 + expected_sep + "ผมเข้าใจถูกไหมครับ?")
                 self.assertIn("我想确认一下：", model_inputs[-1])
                 self.assertTrue(model_inputs[-1].endswith("可以这样理解么？"))
 
@@ -867,7 +872,7 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             for question in ("ผมเข้าใจถูกไหม?", "เข้าใจแบบนี้ได้ไหม?", "อย่างนี้เข้าใจไหม?", "คุณเข้าใจไหม?", "ผม เข้าใจถูกไหม?"):
                 with self.subTest(question=question):
                     answer = body + question
-                    self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), body + "ผมเข้าใจถูกไหม?")
+                    self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), body + "ผมเข้าใจถูกไหมครับ?")
                     listener_source = "你听明白了吗？"
                     self.assertEqual(translator_bot.call_hy_mt3_generate("", [], listener_source), answer)
             answer = body + "ผมสรุปแบบนี้ถูกต้องหรือเปล่าครับ?"
