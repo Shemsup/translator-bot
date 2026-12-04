@@ -677,9 +677,24 @@ class TranslatorBotTest(unittest.TestCase):
         prompt = translator_bot._hy_mt3_compact_prompt("", chinese.text)
         self.assertIn("Keep a short instruction on one line", prompt)
         self.assertIn("condition together with", prompt)
+        self.assertIn("ยังไม่ต้อง", prompt)
+        self.assertIn("negation only to its own verb", prompt)
+        self.assertNotIn("ยังไม่ต้อง", translator_bot._hy_mt3_compact_prompt("", thai.text))
         self.assertNotIn("farm teammates", translator_bot._hy_mt3_compact_prompt("", thai.text))
         translator_bot.TRANSLATION_PROVIDER = "gemini"
         self.assertEqual(translator_bot.clean_mentions(chinese), "1. 明天测水温 2. 低于26度不要喂")
+
+    def test_local_thai_layout_only_breaks_an_explicit_new_condition(self):
+        answer = "วัดน้ำก่อน ถ้าต่ำกว่า 26 องศา ยังไม่ต้องให้อาหาร แล้วบอกผม"
+        def fake_post(url, **_kwargs):
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 100})
+            return FakeResponse(200, {"choices": [{"message": {"content": answer}}]})
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+             patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
+            result = translator_bot.call_hy_mt3_generate("", [], "先测水温。如果低于26度，先不要喂。")
+            self.assertEqual(result, answer.replace(" ถ้า", "\nถ้า", 1))
+            self.assertEqual(translator_bot.call_hy_mt3_generate("", [], "先测水温，如果低于26度，先不要喂。"), answer)
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()

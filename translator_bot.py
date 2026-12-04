@@ -454,7 +454,9 @@ def _hy_mt3_compact_prompt(system_prompt: str, user_text: str, mode: str = "tran
                 "Keep a short instruction on one line. For several steps, preserve existing list items and use "
                 "a new line for a separate time, step or condition when useful. Keep a condition together with "
                 "its instruction and any prohibition. Do not split at every comma. Preserve the speaker "
-                "(ผม for 我) and do not add meaning, filler or repeated polite particles."
+                "(ผม for 我) and do not add meaning, filler or repeated polite particles. "
+                "Keep each clause's action and polarity separate. For example: 先关灯 means ปิดไฟก่อน; "
+                "先不要开门 means ยังไม่ต้องเปิดประตู. Apply negation only to its own verb. Use บ่อ for a farm pond."
             )
             if "饲料" in user_text:
                 instructions += " In this shrimp-farm context, translate 饲料 as อาหารกุ้ง."
@@ -568,6 +570,9 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
     if mode == "translate":
         _, source_language = _hy_mt3_detect_target(user_text)
         result = _hy_mt3_enforce_shrimp_feed_term(user_text, source_language, result)
+        if source_language == "chinese" and re.search(r"[。！？]\s*(?:如果|假如|要是|若)", user_text):
+            # This only restores a visible sentence break when both texts express it.
+            result = re.sub(r"(?<=\S)[ \t]+(?=ถ้า|หาก)", "\n", result, count=1)
     return result
 
 
