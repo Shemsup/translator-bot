@@ -1253,6 +1253,9 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             ("เหลือสองถุงครึ่ง", "还有2.5袋。"),
             ("还有2袋半。", "เหลือ 2.5 ถุง"),
             ("温度-5度。", "อุณหภูมิ −5 องศา"),
+            ("温度零下5度。", "อุณหภูมิ -5 องศา"),
+            ("温度负5度。", "อุณหภูมิ ลบ 5 องศา"),
+            ("อุณหภูมิลบห้าองศา", "温度零下五度。"),
         ]
         for source, translation in fixtures:
             with self.subTest(source=source, translation=translation):
@@ -1262,6 +1265,7 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                                     ("ใช้สองถุง", "使用6袋。"),
                                     ("金额10000元。", "ยอด 10,500 หยวน"),
                                     ("温度-5度。", "อุณหภูมิ 5 องศา"),
+                                    ("温度零下5度。", "อุณหภูมิ 5 องศา"),
                                     ("还有两袋半。", "เหลือ 2 ถุง")):
             self.assertFalse(translator_bot._hy_mt3_translation_checks(source, translation))
 
