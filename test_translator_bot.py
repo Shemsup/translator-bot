@@ -836,6 +836,31 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         question = "คุณเข้าใจที่ผมพูดไหม?"
         self.assertEqual(translator_bot._hy_mt3_thai_layout("你听明白了吗？", question), question)
 
+    def test_local_thai_confirmation_keeps_the_speakers_closing_question(self):
+        model_inputs = []
+        answer = "ขอทวนหน่อย ถ้าผ่าน ผู้รับจ่าย แต่ถ้าไม่ผ่าน (พบสารตกค้าง) ผู้ส่งจ่าย"
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 100})
+            model_inputs.append(kwargs["json"]["messages"][-1]["content"])
+            return FakeResponse(200, {"choices": [{"message": {"content": answer}}]})
+
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+             patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
+            for sep, expected_sep in (("。\n\n", "\n\n"), ("，", " ")):
+                source = "我大概明白了\n\n能否理解为，通过的话由收货方支付，不通过（发现残留物）那么由供货方支付"
+                result = translator_bot.call_hy_mt3_generate("", [], source + sep + "可以这样理解么？")
+                self.assertEqual(result, "ขอทวนหน่อย\nถ้าผ่าน ผู้รับจ่าย\nแต่ถ้าไม่ผ่าน (พบสารตกค้าง) ผู้ส่งจ่าย"
+                                 + expected_sep + "ผมเข้าใจถูกไหม?")
+                self.assertIn("我想确认一下：", model_inputs[-1])
+                self.assertNotIn("可以这样理解", model_inputs[-1])
+
+            for source in ("我明白了。你听明白了吗？", "明天安排检查水温。", "可以这样理解么？"):
+                result = translator_bot.call_hy_mt3_generate("", [], source)
+                self.assertEqual(result, answer)
+                self.assertEqual(model_inputs[-1], source)
+
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
         key = "shem-fixture-key"
