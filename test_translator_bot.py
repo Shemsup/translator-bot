@@ -21,6 +21,10 @@ socket.getaddrinfo = _blocked_network
 import translator_bot
 
 
+SYNTHETIC_USER = "U" + "1" * 32
+SYNTHETIC_GROUP = "C" + "2" * 32
+
+
 class FakeResponse:
     def __init__(self, status_code, payload):
         self.status_code = status_code
@@ -57,16 +61,17 @@ class TranslatorBotTest(unittest.TestCase):
         translator_bot.GEMINI_API_BASE_URL_OVERRIDE = ""
         translator_bot.GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com"
         translator_bot.TRANSLATION_PROVIDER = "gemini"
+        translator_bot.ALLOWED_USER_ID = ""
         translator_bot.HY_MT3_API_BASE_URL = "http://127.0.0.1:51337/v1/chat/completions"
         translator_bot.HY_MT3_API_KEY_FILE = "/private/fake/hy-mt3-api.key"
         translator_bot.ADMIN_LOG_TOKEN = "admin-test-token"
 
-    def _signed_line_event(self, text, reply_token):
+    def _signed_line_event(self, text, reply_token, source=None):
         payload = {
             "events": [{
                 "type": "message",
                 "replyToken": reply_token,
-                "source": {"type": "user", "userId": "U123456789"},
+                "source": source if source is not None else {"type": "user", "userId": SYNTHETIC_USER},
                 "timestamp": 1796400000000,
                 "message": {"type": "text", "id": "msg-synthetic", "text": text},
             }]
@@ -228,14 +233,14 @@ class TranslatorBotTest(unittest.TestCase):
             self.assertEqual(client.get("/diag-gemini", headers={"X-Admin-Token": "admin-test-token"}).status_code, 200)
 
     def test_health_does_not_write_request_ip_into_log_buffer(self):
-        before = list(translator_bot.log_buffer.buffer)
+        before = list(translator_bot.log_buffer.recent_lines)
         response = translator_bot.app.test_client().get("/health", headers={"X-Forwarded-For": "198.51.100.23"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(list(translator_bot.log_buffer.buffer), before)
+        self.assertEqual(list(translator_bot.log_buffer.recent_lines), before)
 
     def test_logs_are_plain_text_and_redact_identifiers_and_inbound_text(self):
-        translator_bot.log_buffer.buffer.clear()
-        translator_bot.log_buffer.buffer.extend([
+        translator_bot.log_buffer.recent_lines.clear()
+        translator_bot.log_buffer.recent_lines.extend([
             "received U123456789 (Target: C987654321)",
             "ข้อความที่ทำความสะอาดแล้ว: private test message",
         ])
@@ -474,6 +479,7 @@ class TranslatorBotTest(unittest.TestCase):
 
     def test_hy_mt3_signed_webhook_translates_both_directions_with_line_and_sheets_stubbed(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_USER
         results = iter(["池塘水质正常", "คุณภาพน้ำในบ่อปกติครับ", "อาหารสัตว์เหลือ 2 ถุง ถุงละ 20 กิโลกรัม ใช้ของเก่าก่อน อย่าเปิดถุงใหม่ครับ"])
         requests_seen = []
         replies = []
@@ -533,6 +539,44 @@ class TranslatorBotTest(unittest.TestCase):
         ])
         self.assertIn("อาหารกุ้งเหลือ 2 ถุง ถุงละ 20 กิโลกรัม", sheets_log.call_args_list[2].args[3])
 
+    def test_hy_mt3_signed_webhook_only_processes_explicitly_allowed_sources(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        allowlist = f"{SYNTHETIC_USER}, {SYNTHETIC_GROUP}"
+        outsider = "U" + "3" * 32
+        cases = [
+            (allowlist, {"type": "user", "userId": SYNTHETIC_USER}, True),
+            (allowlist, {"type": "group", "groupId": SYNTHETIC_GROUP, "userId": outsider}, True),
+            (allowlist, {"type": "group", "groupId": SYNTHETIC_GROUP}, True),
+            (allowlist, {"type": "user", "userId": outsider}, False),
+            (allowlist, {"type": "user"}, False),
+            (allowlist, {"type": "group", "groupId": "C" + "4" * 32, "userId": outsider}, False),
+            ("", {"type": "user", "userId": SYNTHETIC_USER}, False),
+            ("*", {"type": "user", "userId": SYNTHETIC_USER}, False),
+            ("ALL", {"type": "user", "userId": SYNTHETIC_USER}, False),
+            (f"{SYNTHETIC_USER},*", {"type": "user", "userId": SYNTHETIC_USER}, False),
+        ]
+
+        class InlineThread:
+            def __init__(self, target, args):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                self.target(*self.args)
+
+        with patch.object(translator_bot.threading, "Thread", InlineThread), \
+             patch.object(translator_bot, "reply_to_line") as reply:
+            for configured, source, allowed in cases:
+                with self.subTest(source=source, allowed=allowed):
+                    reply.reset_mock()
+                    translator_bot.ALLOWED_USER_ID = configured
+                    body, signature = self._signed_line_event("++reset", "synthetic-reply", source)
+                    response = translator_bot.app.test_client().post(
+                        "/callback", data=body, headers={"X-Line-Signature": signature}
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(reply.call_count, int(allowed))
+
     def test_hy_mt3_signed_webhook_rejects_bad_signature_without_translation(self):
         body, signature = self._signed_line_event("synthetic", "reply-invalid")
         client = translator_bot.app.test_client()
@@ -543,6 +587,7 @@ class TranslatorBotTest(unittest.TestCase):
 
     def test_hy_mt3_signed_webhook_acknowledges_before_async_translation_finishes(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_USER
         body, signature = self._signed_line_event("คุณภาพน้ำในบ่อปกติ", "reply-async")
         client = translator_bot.app.test_client()
         pending_threads = []
@@ -583,6 +628,7 @@ class TranslatorBotTest(unittest.TestCase):
 
     def test_hy_mt3_error_uses_safe_line_fallback_without_retry(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_USER
         calls = []
         replies = []
 
@@ -597,7 +643,7 @@ class TranslatorBotTest(unittest.TestCase):
              patch.object(translator_bot.requests, "Session", return_value=session), \
              patch.object(translator_bot, "reply_to_line", side_effect=lambda token, text, **kwargs: replies.append(text) or True), \
              patch.object(translator_bot, "enqueue_chat_log"):
-            translator_bot.process_text_message("reply-test", "U123456789", "ข้อความสมมติ", "U123456789")
+            translator_bot.process_text_message("reply-test", SYNTHETIC_USER, "ข้อความสมมติ", SYNTHETIC_USER)
 
         self.assertEqual(calls, [
             "http://127.0.0.1:51337/v1/chat/completions/input_tokens",
@@ -631,7 +677,7 @@ class TranslatorBotTest(unittest.TestCase):
         buffer = translator_bot.LiveLogBuffer(stream)
         canary = "private line\nU123456789 C987654321 document-secret.pdf"
         buffer.write(canary)
-        self.assertEqual(list(buffer.buffer), [])
+        self.assertEqual(list(buffer.recent_lines), [])
         self.assertEqual(stream.getvalue(), canary)
 
     def test_webhook_stream_and_protected_logs_omit_multiline_and_identifiers(self):

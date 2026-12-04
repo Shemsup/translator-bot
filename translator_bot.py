@@ -29,7 +29,7 @@ app = Flask(__name__)
 class LiveLogBuffer:
     def __init__(self, stream):
         self.stream = stream
-        self.buffer = deque(maxlen=150)
+        self.recent_lines = deque(maxlen=150)
     def write(self, msg):
         return self.stream.write(msg)
     def flush(self):
@@ -117,7 +117,17 @@ def get_drive_service():
 # ============================================================
 # 🛡️ ระบบตรวจสอบสิทธิ์ผู้ใช้งาน (Authorization Check)
 # ============================================================
+def restricted_line_ids(value: str) -> frozenset[str]:
+    entries = [entry.strip() for entry in value.split(",")]
+    if not all(re.fullmatch(r"[UCR][0-9a-fA-F]{32}", entry) for entry in entries):
+        return frozenset()
+    return frozenset(entries)
+
+
 def is_user_allowed(user_id: str, target_id: str = None) -> bool:
+    if TRANSLATION_PROVIDER == "hy_mt3_local":
+        allowed = restricted_line_ids(ALLOWED_USER_ID)
+        return user_id in allowed or target_id in allowed
     if not ALLOWED_USER_ID or ALLOWED_USER_ID in ["ใส่_LINE_USER_ID_ตรงนี้", "*", "ALL"]:
         return True
     allowed_list = [uid.strip() for uid in ALLOWED_USER_ID.split(",") if uid.strip()]
@@ -1124,7 +1134,7 @@ def debug_config():
 @app.route("/logs", methods=["GET"])
 def get_logs():
     require_admin_token()
-    lines = [line for line in log_buffer.buffer if "ข้อความที่ทำความสะอาดแล้ว:" not in line]
+    lines = [line for line in log_buffer.recent_lines if "ข้อความที่ทำความสะอาดแล้ว:" not in line]
     sanitized = re.sub(r"\b(?:U|C|R)[0-9A-Za-z_-]{6,}\b", "[redacted]", "\n".join(lines))
     return Response(sanitized, mimetype="text/plain")
 
@@ -1207,4 +1217,9 @@ if __name__ == "__main__":
     print("🦐 น้องกุ้งนักแปล (Translator Bot v2.2) กำลังทำงาน...")
     print("🔗 Webhook URL พร้อมรับข้อมูลที่พอร์ต 5051")
     print("==================================================")
-    app.run(host="0.0.0.0", port=5051)
+    if TRANSLATION_PROVIDER == "hy_mt3_local":
+        if not restricted_line_ids(ALLOWED_USER_ID):
+            raise SystemExit("Hy-MT3 requires an explicit LINE allowlist")
+        app.run(host="127.0.0.1", port=5051)
+    else:
+        app.run(host="0.0.0.0", port=5051)
