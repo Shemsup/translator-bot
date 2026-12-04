@@ -152,6 +152,23 @@ class SheetsOutboxTest(unittest.TestCase):
         self.assertEqual(delivery_tick(self.outbox, late_ack), "expired")
         self.assertEqual(self.stored_rows(), [])
 
+    def test_failed_row_waits_across_ticks_and_reopen_without_holding_up_others(self):
+        self.assertEqual(self.enqueue("first"), "queued")
+        self.assertEqual(self.enqueue("second"), "queued")
+        attempts = []
+        def timeout(request):
+            attempts.append(request["key"])
+            raise TimeoutError("fixture")
+        self.assertEqual(delivery_tick(self.outbox, timeout, sleep=lambda _: None), "unconfirmed")
+        self.outbox = self.reopen()
+        receiver = RaceSafeReceiver()
+        self.assertEqual(delivery_tick(self.outbox, receiver), "confirmed")
+        self.assertNotIn(attempts[0], receiver.rows)
+        self.assertEqual(delivery_tick(self.outbox, receiver), "empty")
+        self.now += 30
+        self.assertEqual(delivery_tick(self.outbox, receiver), "confirmed")
+        self.assertIn(attempts[0], receiver.rows)
+
     def test_conflict_is_quarantined_without_blocking_later_rows(self):
         self.assertEqual(self.enqueue("conflict"), "queued")
         self.assertEqual(self.enqueue("next"), "queued")

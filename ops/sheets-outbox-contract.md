@@ -21,7 +21,9 @@ to implement the contract below.
   returns `{key, status: "duplicate"}`. A same-key mismatch returns a conflict.
   A timeout after the write is safe to retry against this contract.
 - A scheduled fixture tick attempts the same key at most three times, waiting
-  one and two seconds between unconfirmed attempts. A conflict blocks that
+  one and two seconds between unconfirmed attempts. After three failed
+  attempts the row waits another 30 seconds, including across restart,
+  so other rows can proceed. A conflict blocks that
   row from further automatic delivery until expiry, allowing later rows to
   proceed. An expired row never starts another attempt, and a late response
   cannot restore a deleted payload.

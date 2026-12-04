@@ -39,11 +39,14 @@ class SheetsOutbox:
             db.execute("""CREATE TABLE IF NOT EXISTS outbox(
                 key TEXT PRIMARY KEY, expires REAL NOT NULL,
                 payload BLOB, payload_bytes INTEGER NOT NULL,
-                blocked INTEGER NOT NULL DEFAULT 0
+                blocked INTEGER NOT NULL DEFAULT 0,
+                eligible_at REAL NOT NULL DEFAULT 0
             )""")
             columns = {column[1] for column in db.execute("PRAGMA table_info(outbox)")}
             if "blocked" not in columns:
                 db.execute("ALTER TABLE outbox ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")
+            if "eligible_at" not in columns:
+                db.execute("ALTER TABLE outbox ADD COLUMN eligible_at REAL NOT NULL DEFAULT 0")
             self._expire(db, self.clock())
 
     @staticmethod
@@ -101,15 +104,22 @@ class SheetsOutbox:
             db.execute("INSERT INTO outbox(key, expires, payload, payload_bytes) VALUES (?, ?, ?, ?)", (key, expires, payload, len(payload)))
         return "queued"
 
+    def defer(self, key, seconds):
+        with self._transaction() as db:
+            now = self.clock()
+            self._expire(db, now)
+            db.execute("""UPDATE outbox SET eligible_at=MAX(eligible_at, ?)
+                WHERE key=? AND payload IS NOT NULL AND blocked=0""", (now + seconds, key))
+
     def deliver_one(self, receiver, *, delivery_key=None):
         with self._transaction() as db:
             now = self.clock()
             expired = self._expire(db, now)
-            query = "SELECT key, payload, expires FROM outbox WHERE payload IS NOT NULL AND blocked=0"
+            query = "SELECT key, payload, expires FROM outbox WHERE payload IS NOT NULL AND blocked=0 AND eligible_at<=?"
             if delivery_key is None:
-                row = db.execute(query + " ORDER BY rowid LIMIT 1").fetchone()
+                row = db.execute(query + " ORDER BY rowid LIMIT 1", (now,)).fetchone()
             else:
-                row = db.execute(query + " AND key=?", (delivery_key,)).fetchone()
+                row = db.execute(query + " AND key=?", (now, delivery_key)).fetchone()
         if row is None:
             return "expired" if expired else "empty"
 
@@ -160,6 +170,9 @@ def delivery_tick(outbox, receiver, *, sleep=time.sleep):
 
     for delay in (1, 2, None):
         result = outbox.deliver_one(remember_key, delivery_key=key)
-        if result != "unconfirmed" or delay is None:
+        if result != "unconfirmed":
+            return result
+        if delay is None:
+            outbox.defer(key, 30)
             return result
         sleep(delay)
