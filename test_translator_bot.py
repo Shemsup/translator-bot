@@ -889,6 +889,34 @@ class TranslatorBotTest(unittest.TestCase):
                             "type": "text", "text": "คำแปลครบ", "quoteToken": "quote",
                         }, job.retry_key))
 
+    def test_delayed_failure_crossing_reply_cutoff_pushes_only_before_reply_attempt(self):
+        from types import SimpleNamespace
+
+        for reply_fails, expected_push in ((False, 1), (True, 0)):
+            with self.subTest(reply_fails=reply_fails):
+                clock = Mock(return_value=54.99)
+                line, push = Mock(), Mock()
+
+                def message(**kwargs):
+                    if not reply_fails:
+                        clock.return_value = 55.01
+                    return SimpleNamespace(**kwargs)
+
+                if reply_fails:
+                    line.reply_message.side_effect = OSError("fixture")
+                with patch.object(translator_bot.time, "monotonic", clock), \
+                     patch.object(translator_bot.threading, "Timer"), \
+                     patch.object(translator_bot, "TextSendMessage", side_effect=message), \
+                     patch.object(translator_bot, "line_bot_api", line), \
+                     patch.object(translator_bot, "LineBotApi", return_value=push):
+                    job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
+                    self.assertEqual(job.finish(None, failure_message="ลองใหม่"), not reply_fails)
+                    self.assertFalse(job.finish("duplicate"))
+                self.assertEqual(line.reply_message.call_count, int(reply_fails))
+                self.assertEqual(push.push_message.call_count, expected_push)
+                if expected_push:
+                    self.assertEqual(push.push_message.call_args.args[1].quote_token, "quote")
+
     def test_delayed_line_sdk_serializes_silent_notice_and_quoted_push(self):
         shared = translator_bot.LineBotApi("test-token")
         isolated = translator_bot.LineBotApi("test-token")
@@ -1152,7 +1180,7 @@ class TranslatorBotTest(unittest.TestCase):
                 report = str(diagnostics.call_args_list)
                 self.assertNotIn("private fixture", report)
                 if rejected:
-                    self.assertIn("method=push category=4xx elapsed_s=41", report)
+                    self.assertIn("method=push category=rate_limited elapsed_s=41", report)
                 if failure_at == 90:
                     self.assertIn("status=deadline_expired elapsed_s=90", report)
 
