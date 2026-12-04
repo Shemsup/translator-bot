@@ -1126,10 +1126,15 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                          ("检查商品（确认型号！编号 No. 3）。", "然后回复。"))
         self.assertIsNone(split("通过的话买家支付。\n不通过的话厂家支付。"))
         for tied_pair in ("通过，买家付款。\n\n否则供应商付款。",
+                          "买家支付检测费。\n\n（否则）由供应商支付。",
+                          "买家支付检测费。\n\n「（ 否则）由供应商支付。」",
+                          "买家支付检测费。\n\n\"否则\"由供应商支付。",
                           "若验收通过，买家付款。\n\n若验收不通过，供应商付款。",
                           "如果验收通过，买家付款。\n\n如果验收不通过，供应商付款。"):
             with self.subTest(tied_pair=tied_pair):
                 self.assertIsNone(split(tied_pair))
+        tied_pair = "买家支付检测费。\n\n（否则）由供应商支付。"
+        self.assertEqual(split("先介绍样品。\n\n" + tied_pair), ("先介绍样品。", tied_pair))
         self.assertIsNone(split("请检查（编号。\n不要修改。"))
         for text, failure in (("พรุ่งนี้ตรวจบ่อ แล้วบอกผม", translator_bot.HyMT3TextLimitError("limit")),
                               ("先检查样品。再回复。", RuntimeError("unavailable")),
