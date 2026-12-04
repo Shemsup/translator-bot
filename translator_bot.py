@@ -570,9 +570,14 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
     if mode == "translate":
         _, source_language = _hy_mt3_detect_target(user_text)
         result = _hy_mt3_enforce_shrimp_feed_term(user_text, source_language, result)
-        if source_language == "chinese" and re.search(r"[。！？]\s*(?:如果|假如|要是|若)", user_text):
-            # This only restores a visible sentence break when both texts express it.
-            result = re.sub(r"(?<=\S)[ \t]+(?=ถ้า|หาก)", "\n", result, count=1)
+        if source_language == "chinese" and "\n" not in result:
+            source_conditions = list(re.finditer(r"如果|假如|要是|若", user_text))
+            thai_conditions = list(re.finditer(r"(?:^|[ \t]+)(?=ถ้า|หาก)", result))
+            if len(source_conditions) == len(thai_conditions) == 1:
+                before = user_text[:source_conditions[0].start()].rstrip()
+                boundary = thai_conditions[0]
+                if before.endswith(("。", "！", "？")) and boundary.start() > 0:
+                    result = result[:boundary.start()] + "\n" + result[boundary.end():]
     return result
 
 
