@@ -626,12 +626,13 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
             result = _hy_mt3_thai_layout(user_text, result)
             if confirmation:
                 closing_question = re.search(
-                    r"(?<!\S)(?:ผม)?เข้าใจ(?:แบบนี้|อย่างนี้)?(?:ได้|ถูก|ถูกต้อง)?"
+                    r"(?<!\S)(?:(?:ผม|คุณ)[ \t]*)?(?:(?:แบบนี้|อย่างนี้)[ \t]*)?"
+                    r"เข้าใจ(?:แบบนี้|อย่างนี้)?(?:ได้|ถูก|ถูกต้อง)?"
                     r"(?:ไหม|มั้ย)(?:ครับ)?[?？]?$", result,
                 )
                 if closing_question:
                     result = result[:closing_question.start()] + "ผมเข้าใจถูกไหม?"
-                elif not re.search(r"(?:เข้าใจ|ตีความ)[^\n?？]{0,35}(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)[^\n]*$", result):
+                elif not re.search(r"(?:เข้าใจ|ตีความ|สรุป|ทวน)[^\n?？]{0,35}(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)[^\n]*$", result):
                     separator = "\n\n" if confirmation["separator"].count("\n") >= 2 else " "
                     result += separator + "ผมเข้าใจถูกไหม?"
     return result
