@@ -1039,12 +1039,19 @@ class TranslatorBotTest(unittest.TestCase):
                           "买家支付检测费。\n\n（否则）由供应商支付。",
                           "买家支付检测费。\n\n「（ 否则）由供应商支付。」",
                           "买家支付检测费。\n\n\"否则\"由供应商支付。",
+                          "买家支付检测费。\n\n（\u3000否则）由供应商支付。",
+                          "买家支付检测费。\n\n（\u00a0否则）由供应商支付。",
+                          "买家支付检测费。\n\n「（\n否则）由供应商支付。」",
                           "若验收通过，买家付款。\n\n若验收不通过，供应商付款。",
                           "如果验收通过，买家付款。\n\n如果验收不通过，供应商付款。"):
             with self.subTest(tied_pair=tied_pair):
                 self.assertIsNone(split(tied_pair))
         tied_pair = "买家支付检测费。\n\n（否则）由供应商支付。"
         self.assertEqual(split("先介绍样品。\n\n" + tied_pair), ("先介绍样品。", tied_pair))
+        quoted = '他说:"先检查编号！\n\n再确认颜色。"'
+        self.assertIsNone(split(quoted))
+        self.assertEqual(split(quoted + "\n\n然后通知厂家。"), (quoted, "然后通知厂家。"))
+        self.assertIsNone(split('他说:"先检查编号。\n\n再确认颜色。'))
         self.assertIsNone(split("请检查（编号。\n不要修改。"))
         for text, failure in (("พรุ่งนี้ตรวจบ่อ แล้วบอกผม", translator_bot.HyMT3TextLimitError("limit")),
                               ("先检查样品。再回复。", RuntimeError("unavailable")),
