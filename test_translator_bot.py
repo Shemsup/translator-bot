@@ -721,6 +721,14 @@ class TranslatorBotTest(unittest.TestCase):
         )
         reversed_answer = "ผมพอเข้าใจแล้ว ถ้าไม่ผ่าน ผู้ซื้อจ่าย ถ้าผ่าน ผู้ขายจ่าย"
         self.assertEqual(translator_bot._hy_mt3_thai_layout(source, reversed_answer), reversed_answer)
+        for time_clause in ("ถ้าผ่านไปสองวัน", "ถ้าผ่าน ไปสองวัน"):
+            with self.subTest(time_clause=time_clause):
+                elapsed = f"ผมพอเข้าใจแล้ว {time_clause} ผู้ขายจ่าย ถ้าไม่ผ่าน ผู้ซื้อจ่าย"
+                self.assertEqual(translator_bot._hy_mt3_thai_layout(source, elapsed), elapsed)
+        two_negative = "未通过的话由卖家支付，不通过的话由买家支付。"
+        self.assertEqual(translator_bot._hy_mt3_thai_layout(two_negative, answer), answer)
+        mixed = "通过的话由卖家支付，尚未通过的话由买家支付。"
+        self.assertEqual(translator_bot._hy_mt3_thai_layout(mixed, answer), expected)
         question = "คุณเข้าใจที่ผมพูดไหม?"
         self.assertEqual(translator_bot._hy_mt3_thai_layout("你听明白了吗？", question), question)
 

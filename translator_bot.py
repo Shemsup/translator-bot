@@ -499,13 +499,13 @@ def _hy_mt3_input_tokens_url(endpoint: str) -> str:
 
 def _hy_mt3_thai_layout(source: str, translation: str) -> str:
     # Format a matched pass/fail pair without moving clauses or editing words.
-    source_pair = re.findall(r"(不通过|没通过|不合格|通过|合格)的话", source)
+    source_pair = re.findall(r"(?<![不没未无否非])([不没未]?(?:通过|合格))的话", source)
     thai_pair = list(re.finditer(
-        r"(?:^|[ \t]+)(?P<clause>(?:แล้ว[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน))",
+        r"(?:^|[ \t]+)(?P<clause>(?:แล้ว[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?=$|[ \t.,!?。！？]|ก็)(?![ \t]*ไป))",
         translation, re.MULTILINE,
     ))
     if len(source_pair) == len(thai_pair) == 2:
-        source_polarity = [word.startswith(("不", "没")) for word in source_pair]
+        source_polarity = [word.startswith(("不", "没", "未")) for word in source_pair]
         thai_polarity = [match["polarity"] == "ไม่ผ่าน" for match in thai_pair]
         if source_polarity == thai_polarity and source_polarity[0] != source_polarity[1]:
             for match in reversed(thai_pair):
