@@ -838,6 +838,11 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             translator_bot._hy_mt3_thai_layout(annotated, unspaced),
             unspaced.replace(" ถ้าตรวจผ่าน", "\nถ้าตรวจผ่าน").replace(" แต่ถ้า", "\nแต่ถ้า"),
         )
+        attached = "ขอทวน ถ้าผ่าน ลูกค้าจ่ายค่าตรวจแต่ถ้าไม่ผ่าน (พบสารตกค้าง) ผู้จัดหาจ่าย"
+        attached_expected = attached.replace(" ถ้าผ่าน", "\nถ้าผ่าน").replace("แต่ถ้า", "\nแต่ถ้า")
+        self.assertEqual(translator_bot._hy_mt3_thai_layout(annotated, attached), attached_expected)
+        self.assertEqual(translator_bot._hy_mt3_thai_layout(annotated, attached_expected), attached_expected)
+        self.assertEqual(translator_bot._hy_mt3_thai_layout("请确认。", attached), attached)
         question = "คุณเข้าใจที่ผมพูดไหม?"
         self.assertEqual(translator_bot._hy_mt3_thai_layout("你听明白了吗？", question), question)
 
@@ -878,6 +883,21 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             answer = body + "ผมสรุปแบบนี้ถูกต้องหรือเปล่าครับ?"
             self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), answer)
 
+
+    def test_local_model_rejects_truncation_before_restoring_confirmation(self):
+        def fake_post(url, **_kwargs):
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 100})
+            return FakeResponse(200, {"choices": [{
+                "finish_reason": "length",
+                "message": {"content": "ถ้าผ่าน ผู้รับจ่าย แต่ถ้าไม่ผ่าน"},
+            }]})
+
+        source = "我明白了。通过的话由收货方支付，不通过的话由供货方支付。\n\n可以这样理解么？"
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+             patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
+            with self.assertRaisesRegex(RuntimeError, "incomplete translation"):
+                translator_bot.call_hy_mt3_generate("", [], source)
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()

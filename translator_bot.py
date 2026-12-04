@@ -506,7 +506,7 @@ def _hy_mt3_chinese_condition_polarities(source: str) -> list:
 def _hy_mt3_thai_layout(source: str, translation: str) -> str:
     source_polarity = _hy_mt3_chinese_condition_polarities(source)
     thai_pair = list(re.finditer(
-        r"(?:^|[ \t]+)(?P<clause>(?:(?:แล้ว|แต่)[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?:[ \t]*การตรวจ)?(?=$|[ \t.,!?。！？(（]|ก็|ค่าใช้จ่าย)(?![ \t]*ไป))",
+        r"(?:^|[ \t]+|(?=แต่[ \t]*ถ้า))(?P<clause>(?:(?:แล้ว|แต่)[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน)(?:[ \t]*การตรวจ)?(?=$|[ \t.,!?。！？(（]|ก็|ค่าใช้จ่าย)(?![ \t]*ไป))",
         translation, re.MULTILINE,
     ))
     if len(source_polarity) == len(thai_pair) == 2:
@@ -514,7 +514,7 @@ def _hy_mt3_thai_layout(source: str, translation: str) -> str:
         if source_polarity == thai_polarity and source_polarity[0] != source_polarity[1]:
             for match in reversed(thai_pair):
                 boundary = match.start()
-                if boundary and translation[boundary - 1] != "\n" and translation[boundary] in " \t":
+                if boundary and translation[boundary - 1] != "\n":
                     translation = translation[:boundary] + "\n" + translation[match.start("clause"):]
             return translation
 
@@ -610,9 +610,14 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
         raise RuntimeError("Local Hy-MT3 request failed")
     try:
         choices = response.json().get("choices") or []
-        result = choices[0].get("message", {}).get("content", "").strip() if choices else ""
+        choice = choices[0] if choices else {}
+        finish_reason = choice.get("finish_reason")
+        result = choice.get("message", {}).get("content", "").strip()
     except (AttributeError, IndexError, TypeError, ValueError):
-        result = ""
+        finish_reason, result = None, ""
+    if finish_reason == "length":
+        print("event=local_model status=failed category=truncated_response")
+        raise RuntimeError("Local Hy-MT3 returned an incomplete translation")
     if not result:
         print("event=local_model status=failed category=empty_response")
         raise RuntimeError("Local Hy-MT3 returned no translation")
