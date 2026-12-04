@@ -696,6 +696,24 @@ class TranslatorBotTest(unittest.TestCase):
             self.assertNotIn(fixture_text, log)
             self.assertNotIn("synthetic-private-error", log)
 
+    def test_local_chat_log_bounds_queue_and_wakes_existing_worker(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        limit = translator_bot.LOCAL_CHAT_LOG_QUEUE_LIMIT
+        with patch.object(translator_bot, "local_chat_log_dropped_count", 0), \
+             patch.object(translator_bot, "local_chat_log_wakeup") as wakeup, \
+             patch.object(translator_bot.threading, "Thread") as thread, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            for index in range(limit + 3):
+                translator_bot.enqueue_chat_log("fixture", "fixture", f"fixture-{index}", "fixture")
+            self.assertEqual(len(translator_bot.chat_log_queue), limit)
+            self.assertEqual(translator_bot.chat_log_queue[0]["raw_text"], "fixture-0")
+            self.assertEqual(translator_bot.chat_log_queue[-1]["raw_text"], f"fixture-{limit - 1}")
+            self.assertEqual(translator_bot.local_chat_log_dropped_count, 3)
+            self.assertIn("status=chat_log_queue_full total=3", output.getvalue())
+            self.assertNotIn(f"fixture-{limit}", output.getvalue())
+        thread.assert_not_called()
+        self.assertTrue(wakeup.set.called)
+
     def test_local_chat_log_redirect_fetches_only_the_acknowledgement(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         redirect = FakeResponse(302, None)

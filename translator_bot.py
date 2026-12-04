@@ -861,11 +861,16 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
 chat_log_queue = deque()
 local_chat_log_flush_lock = threading.Lock()
 local_chat_log_unconfirmed_count = 0
+local_chat_log_dropped_count = 0
+local_chat_log_wakeup = threading.Event()
+LOCAL_CHAT_LOG_QUEUE_LIMIT = 100
 chat_log_lock = threading.Lock()
 CHAT_LOG_BATCH_SIZE = 5
 CHAT_LOG_FLUSH_INTERVAL = 30.0  # ตรวจสอบและส่งทุก 30 วินาที
 
 def enqueue_chat_log(user_id: str, target_id: str, raw_text: str, translated_text: str, mode: str = "translate"):
+    global local_chat_log_dropped_count
+
     if not raw_text or not translated_text:
         return
     th_now = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S")
@@ -877,12 +882,20 @@ def enqueue_chat_log(user_id: str, target_id: str, raw_text: str, translated_tex
         "raw_text": raw_text,
         "translated_text": translated_text
     }
+    local = TRANSLATION_PROVIDER == "hy_mt3_local"
     with chat_log_lock:
+        if local and len(chat_log_queue) >= LOCAL_CHAT_LOG_QUEUE_LIMIT:
+            local_chat_log_dropped_count += 1
+            print(f"event=sheets status=chat_log_queue_full total={local_chat_log_dropped_count}")
+            return
         chat_log_queue.append(entry)
         q_len = len(chat_log_queue)
     print(f"event=sheets status=chat_log_queued count={q_len}")
     if q_len >= CHAT_LOG_BATCH_SIZE:
-        threading.Thread(target=flush_chat_logs, daemon=True).start()
+        if local:
+            local_chat_log_wakeup.set()
+        else:
+            threading.Thread(target=flush_chat_logs, daemon=True).start()
 
 def flush_local_chat_logs():
     global local_chat_log_unconfirmed_count
@@ -969,7 +982,16 @@ def chat_log_flusher_daemon():
                 flush_chat_logs()
         except Exception:
             print("event=sheets status=chat_log_worker_error")
-        time.sleep(CHAT_LOG_FLUSH_INTERVAL)
+        if TRANSLATION_PROVIDER == "hy_mt3_local":
+            if GAS_WEBAPP_URL:
+                with chat_log_lock:
+                    has_batch = len(chat_log_queue) >= CHAT_LOG_BATCH_SIZE
+                if has_batch:
+                    continue
+            local_chat_log_wakeup.wait(CHAT_LOG_FLUSH_INTERVAL)
+            local_chat_log_wakeup.clear()
+        else:
+            time.sleep(CHAT_LOG_FLUSH_INTERVAL)
 
 if os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
     threading.Thread(target=chat_log_flusher_daemon, daemon=True).start()
