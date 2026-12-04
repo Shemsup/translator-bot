@@ -1287,29 +1287,36 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                 ("请准备105公斤。", "เตรียมหนึ่งร้อยห้ากิโลกรัม"),
                 ("准备三点五公斤。", "เตรียม 3.5 กิโลกรัม"),
                 ("เตรียมสองจุดห้ากิโลกรัม", "准备2.5公斤。"),
-                ("ลบ 5 องศา", "零下5度。")):
+                ("ลบ 5 องศา", "零下5度。"),
+                ("准备三点五公斤，另备250克。", "เตรียม 3.5 กิโลกรัม และเตรียมอีกสองร้อยห้าสิบกรัม"),
+                ("เตรียม 3.5 กิโลกรัม และเตรียมอีกสองร้อยห้าสิบกรัม", "准备三点五公斤，另备250克。")):
             self.assertTrue(translator_bot._hy_mt3_translation_checks(source, translation))
         self.assertFalse(translator_bot._hy_mt3_translation_checks("准备3.5公斤。", "เตรียม 3.8 กิโลกรัม"))
 
-    def test_ambiguous_written_decimal_reaches_semantic_verifier(self):
-        for destination, verdict in (("เตรียม 3.5 กิโลกรัม", True), ("เตรียม 3.8 กิโลกรัม", False)):
-            with self.subTest(verdict=verdict):
-                calls = []
+    def test_mixed_written_quantities_reach_reviewer_with_only_number_notation_normalized(self):
+        seen = []
 
-                def fake_post(url, **kwargs):
-                    calls.append(url)
-                    if url.endswith("/input_tokens"):
-                        return FakeResponse(200, {"input_tokens": 120})
-                    return FakeResponse(200, {"choices": [{"finish_reason": "stop", "message": {
-                        "content": json.dumps({"ok": verdict}),
-                    }}]})
+        def fake_post(url, **kwargs):
+            if url.endswith("/input_tokens"):
+                return FakeResponse(200, {"input_tokens": 120})
+            seen.append(json.loads(kwargs["json"]["messages"][1]["content"]))
+            return FakeResponse(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}]})
 
-                with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
-                     patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
-                    self.assertIs(translator_bot._hy_mt3_verify_translation(
-                        "", "准备三点五公斤。", destination, translator_bot.time.monotonic() + 12,
-                    ), verdict)
-                self.assertEqual(len(calls), 2)
+        with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+             patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
+            self.assertTrue(translator_bot._hy_mt3_verify_translation(
+                "", "准备三点五公斤，另备250克。", "เตรียม 3.5 กิโลกรัม และเตรียมอีกสองร้อยห้าสิบกรัม",
+                translator_bot.time.monotonic() + 12,
+            ))
+        self.assertEqual(seen, [{"source": "准备3.5公斤，另备250克。",
+                                 "translation": "เตรียม 3.5 กิโลกรัม และเตรียมอีก250กรัม"}])
+        self.assertFalse(translator_bot._hy_mt3_translation_checks(
+            "准备三点五公斤，另备250克。", "เตรียม 3.8 กิโลกรัม และเตรียมอีกสองร้อยห้าสิบกรัม",
+        ))
+
+    def test_reviewer_number_normalization_does_not_rewrite_a_compound_suffix(self):
+        text = "เตรียมหนึ่งพันสองร้อยห้าสิบกรัม"
+        self.assertEqual(translator_bot._hy_mt3_normalize_written_quantities(text, "thai"), text)
 
     def test_local_verifier_rejects_bad_numbers_and_instruction_omission_without_network(self):
         cases = [
