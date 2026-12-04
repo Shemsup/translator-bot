@@ -660,6 +660,21 @@ class TranslatorBotTest(unittest.TestCase):
             translator_bot.HY_MT3_API_KEY_FILE = str(key_file)
             self.assertEqual(translator_bot.load_hy_mt3_api_key(), "local-test-token")
 
+    def test_local_thai_translation_preserves_input_list_and_other_paths_keep_existing_cleanup(self):
+        from types import SimpleNamespace
+
+        chinese = SimpleNamespace(text="@bot 1. 明天测水温\r\n\r\n2. 低于26度不要喂")
+        thai = SimpleNamespace(text="ตรวจอุณหภูมิน้ำ\nงดให้อาหาร")
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        self.assertEqual(translator_bot.clean_mentions(chinese), "1. 明天测水温\n\n2. 低于26度不要喂")
+        self.assertEqual(translator_bot.clean_mentions(thai), "ตรวจอุณหภูมิน้ำ งดให้อาหาร")
+        prompt = translator_bot._hy_mt3_compact_prompt("", chinese.text)
+        self.assertIn("Keep a short instruction on one line", prompt)
+        self.assertIn("condition together with", prompt)
+        self.assertNotIn("farm teammates", translator_bot._hy_mt3_compact_prompt("", thai.text))
+        translator_bot.TRANSLATION_PROVIDER = "gemini"
+        self.assertEqual(translator_bot.clean_mentions(chinese), "1. 明天测水温 2. 低于26度不要喂")
+
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
         key = "shem-fixture-key"
