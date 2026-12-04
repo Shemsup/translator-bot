@@ -702,7 +702,8 @@ def _hy_mt3_split_chinese_message(text: str):
         except RuntimeError:
             continue
         left, right = parts
-        if re.match(r"(?:否则|反之|不然|若不|上述|如上|前者|后者|该条件|(?:在)?这种情况)", right):
+        right_clause = right.lstrip(" \t（(【[「『“‘\"'")
+        if re.match(r"(?:否则|反之|不然|若不|上述|如上|前者|后者|该条件|(?:在)?这种情况)", right_clause):
             continue
         if all(re.search(r"通过|合格", part) for part in (left, right)):
             continue
