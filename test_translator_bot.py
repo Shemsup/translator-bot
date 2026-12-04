@@ -794,6 +794,51 @@ class TranslatorBotTest(unittest.TestCase):
             self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), answer)
 
 
+    def test_delayed_long_chinese_reserves_extra_output_without_growing_context(self):
+        paragraphs = ["工厂已经把 No 3 的样品做好了，请确认外观。" * 3,
+                      "用 AI 把图片从白色改成黑色，先请您批准，再决定是否修改。" * 3]
+
+        for source, delayed, tokens, expected_limit in (
+                ("\n\n\n".join(paragraphs), True, 1600, 384),
+                ("\n\n\n".join(paragraphs), True, 1601, None),
+                ("\n\n\n".join(paragraphs), False, 1700, 256),
+                ("确认样品。", True, 1700, 256),
+                ("ขอตรวจภาพและยืนยันสีก่อน " * 20, True, 1700, 256)):
+            with self.subTest(delayed=delayed, tokens=tokens, expected_limit=expected_limit):
+                generated = []
+
+                def fake_post(url, **kwargs):
+                    if url.endswith("/input_tokens"):
+                        return FakeResponse(200, {"input_tokens": tokens})
+                    generated.append(kwargs["json"])
+                    return FakeResponse(200, {"choices": [{"finish_reason": "stop", "message": {"content": "fixture"}}]})
+
+                with patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+                     patch.object(translator_bot.requests, "Session", return_value=FakeSession(fake_post)):
+                    deadline = translator_bot.time.monotonic() + 90 if delayed else None
+                    if expected_limit is None:
+                        with self.assertRaises(translator_bot.HyMT3TextLimitError):
+                            translator_bot.call_hy_mt3_generate("", [], source, deadline=deadline)
+                        self.assertEqual(generated, [])
+                        continue
+                    translator_bot.call_hy_mt3_generate("", [], source, deadline=deadline)
+                self.assertEqual(generated[0]["max_tokens"], expected_limit)
+                self.assertEqual(generated[0]["messages"][-1]["content"],
+                                 "\n".join(paragraphs) if expected_limit == 384 else source)
+
+    def test_local_mentions_use_utf16_offsets_without_eating_adjacent_words(self):
+        from types import SimpleNamespace
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        source = "📦 @甲No 3 / AI\n工厂已完成@乙，请确认颜色"
+        mentees = [
+            SimpleNamespace(index=len(source[:source.index(tag)].encode("utf-16-le")) // 2,
+                            length=len(tag.encode("utf-16-le")) // 2)
+            for tag in ("@甲", "@乙")
+        ]
+        message = SimpleNamespace(text=source, mention=SimpleNamespace(mentees=mentees))
+        self.assertEqual(translator_bot.clean_mentions(message),
+                         "📦 No 3 / AI\n工厂已完成 ，请确认颜色")
+
     def test_local_model_rejects_truncation_before_restoring_confirmation(self):
         def fake_post(url, **_kwargs):
             if url.endswith("/input_tokens"):
@@ -869,6 +914,23 @@ class TranslatorBotTest(unittest.TestCase):
             job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
             self.assertFalse(job.finish("คำแปลครบ"))
         push.push_message.assert_not_called()
+
+    def test_delayed_text_limit_explains_why_no_translation_was_sent(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        sender = Mock()
+        error = translator_bot.HyMT3TextLimitError("Local Hy-MT3 returned an incomplete translation")
+        with patch.object(translator_bot.time, "monotonic", return_value=3), \
+             patch.object(translator_bot.threading, "Timer"), \
+             patch.object(translator_bot, "line_bot_api", sender), \
+             patch.object(translator_bot, "call_hy_mt3_generate", side_effect=error), \
+             patch.object(translator_bot, "enqueue_chat_log") as log:
+            job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", None, 0)
+            translator_bot.process_text_message("reply", SYNTHETIC_USER, "检查水温", SYNTHETIC_GROUP, job)
+        sender.reply_message.assert_called_once()
+        self.assertIn("แบ่งเป็นข้อความสั้นลง", sender.reply_message.call_args.args[1].text)
+        log.assert_not_called()
+        self.assertEqual(translator_bot.chat_sessions_translate[SYNTHETIC_GROUP]["history"], [])
 
     def test_delayed_group_job_starts_one_model_call_and_never_sends_partial(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
