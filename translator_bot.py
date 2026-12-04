@@ -497,6 +497,35 @@ def _hy_mt3_input_tokens_url(endpoint: str) -> str:
     return parsed._replace(path=parsed.path + "/input_tokens", query="", fragment="").geturl()
 
 
+def _hy_mt3_thai_layout(source: str, translation: str) -> str:
+    # Format a matched pass/fail pair without moving clauses or editing words.
+    source_pair = re.findall(r"(不通过|没通过|不合格|通过|合格)的话", source)
+    thai_pair = list(re.finditer(
+        r"(?:^|[ \t]+)(?P<clause>(?:แล้ว[ \t]*)?(?:ถ้า|หาก|กรณี)[ \t]*(?:ผล(?:ตรวจ)?|ตรวจ)?[ \t]*(?P<polarity>ไม่ผ่าน|ผ่าน))",
+        translation, re.MULTILINE,
+    ))
+    if len(source_pair) == len(thai_pair) == 2:
+        source_polarity = [word.startswith(("不", "没")) for word in source_pair]
+        thai_polarity = [match["polarity"] == "ไม่ผ่าน" for match in thai_pair]
+        if source_polarity == thai_polarity and source_polarity[0] != source_polarity[1]:
+            for match in reversed(thai_pair):
+                boundary = match.start()
+                if boundary and translation[boundary - 1] != "\n" and translation[boundary] in " \t":
+                    translation = translation[:boundary] + "\n" + translation[match.start("clause"):]
+            return translation
+
+    if "\n" not in translation:
+        source_conditions = list(re.finditer(r"如果|假如|要是|若", source))
+        thai_conditions = list(re.finditer(r"(?:^|[ \t]+)(?=ถ้า|หาก)", translation))
+        if len(source_conditions) == len(thai_conditions) == 1:
+            before = source[:source_conditions[0].start()].rstrip()
+            boundary = thai_conditions[0]
+            if (before.endswith(("。", "！", "？")) and boundary.start() > 0
+                    and translation.startswith("ถ้า", boundary.end())):
+                return translation[:boundary.start()] + "\n" + translation[boundary.end():]
+    return translation
+
+
 def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate") -> str:
     endpoint = _hy_mt3_local_endpoint()
     token = load_hy_mt3_api_key()
@@ -570,15 +599,8 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
     if mode == "translate":
         _, source_language = _hy_mt3_detect_target(user_text)
         result = _hy_mt3_enforce_shrimp_feed_term(user_text, source_language, result)
-        if source_language == "chinese" and "\n" not in result:
-            source_conditions = list(re.finditer(r"如果|假如|要是|若", user_text))
-            thai_conditions = list(re.finditer(r"(?:^|[ \t]+)(?=ถ้า|หาก)", result))
-            if len(source_conditions) == len(thai_conditions) == 1:
-                before = user_text[:source_conditions[0].start()].rstrip()
-                boundary = thai_conditions[0]
-                if (before.endswith(("。", "！", "？")) and boundary.start() > 0
-                        and result.startswith("ถ้า", boundary.end())):
-                    result = result[:boundary.start()] + "\n" + result[boundary.end():]
+        if source_language == "chinese":
+            result = _hy_mt3_thai_layout(user_text, result)
     return result
 
 
