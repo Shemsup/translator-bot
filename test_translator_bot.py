@@ -700,6 +700,9 @@ class TranslatorBotTest(unittest.TestCase):
             self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), answer)
             answer = answer.replace("\n", " ")
             self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), answer)
+            answer = "พรุ่งนี้ หากุ้งเพิ่ม เมื่อระดับน้ำต่ำให้แจ้งผม"
+            source = "明天再找虾。若水位低，请告诉我。"
+            self.assertEqual(translator_bot.call_hy_mt3_generate("", [], source), answer)
 
 
     def test_local_health_requires_matching_worker_readiness_key(self):

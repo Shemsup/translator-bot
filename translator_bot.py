@@ -576,7 +576,8 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
             if len(source_conditions) == len(thai_conditions) == 1:
                 before = user_text[:source_conditions[0].start()].rstrip()
                 boundary = thai_conditions[0]
-                if before.endswith(("。", "！", "？")) and boundary.start() > 0:
+                if (before.endswith(("。", "！", "？")) and boundary.start() > 0
+                        and result.startswith("ถ้า", boundary.end())):
                     result = result[:boundary.start()] + "\n" + result[boundary.end():]
     return result
 
