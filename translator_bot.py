@@ -65,6 +65,7 @@ HY_MT3_DELAYED_REPLY = os.environ.get("HY_MT3_DELAYED_REPLY") == "1"
 DELAYED_NOTICE_SECONDS = 40
 DELAYED_REPLY_CUTOFF = 55
 DELAYED_JOB_SECONDS = 90
+DELAYED_SPLIT_SEND_RESERVE = 5
 DELAYED_EVENT_TTL = 120
 DELAYED_EVENT_LIMIT = 128
 delayed_events = {}
@@ -556,6 +557,10 @@ def _hy_mt3_timeout(read_seconds, deadline):
     return Timeout(total=remaining, connect=2, read=read_seconds)
 
 
+def _hy_mt3_has_long_chinese_text(text: str) -> bool:
+    return len(re.findall(r"[㐀-鿿豈-﫿𠀀-𲎯]", text)) >= HY_MT3_LONG_CHINESE_MIN_HAN
+
+
 def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate", *, deadline=None) -> str:
     model_text = user_text
     confirmation = None
@@ -573,7 +578,7 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                 r"(^|[。！？\n][ \t]*)能否理解为[，,]?", r"\1我想确认一下：",
                 user_text,
             )
-        if deadline is not None and len(re.findall(r"[㐀-鿿豈-﫿𠀀-𲎯]", user_text)) >= HY_MT3_LONG_CHINESE_MIN_HAN:
+        if deadline is not None and _hy_mt3_has_long_chinese_text(user_text):
             output_limit = HY_MT3_LONG_CHINESE_OUTPUT_TOKENS
             model_text = re.sub(r"\n(?:[ \t]*\n)+", "\n", model_text)
 
@@ -668,6 +673,60 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                     separator = "\n\n" if confirmation["separator"].count("\n") >= 2 else " "
                     result += separator + "ผมเข้าใจถูกไหมครับ?"
     return result
+
+
+def _hy_mt3_split_chinese_message(text: str):
+    closing = dict(zip("（(【[「『“‘", "）)】]」』”’"))
+    expected = []
+    boundaries = []
+    for match in re.finditer(r"[（(【\[「『“‘）)】\]」』”’。！？!?]|\n+", text):
+        token = match[0]
+        if token in closing:
+            expected.append(closing[token])
+        elif token in closing.values():
+            if not expected or expected.pop() != token:
+                return None
+        elif not expected:
+            boundaries.append((not token.startswith("\n"), match.end()))
+    if expected:
+        return None
+
+    for _, boundary in sorted(boundaries, key=lambda entry: (entry[0], abs(2 * entry[1] - len(text)))):
+        parts = (text[:boundary].rstrip(), text[boundary:].lstrip())
+        if not all(parts):
+            continue
+        try:
+            if any(_hy_mt3_detect_target(part)[1] != "chinese" for part in parts):
+                continue
+        except RuntimeError:
+            continue
+        if all(_hy_mt3_chinese_condition_polarities(part) for part in parts):
+            continue
+        return parts
+    return None
+
+
+def _translate_delayed_hy_mt3(system_prompt, history, text, deadline):
+    try:
+        return call_hy_mt3_generate(system_prompt, history, text, deadline=deadline)
+    except HyMT3TextLimitError:
+        if not _hy_mt3_has_long_chinese_text(text) or _hy_mt3_detect_target(text)[1] != "chinese":
+            raise
+        parts = _hy_mt3_split_chinese_message(text)
+        split_deadline = deadline - DELAYED_SPLIT_SEND_RESERVE
+        if not parts or time.monotonic() >= split_deadline:
+            raise
+        translations = []
+        try:
+            for part in parts:
+                if time.monotonic() >= split_deadline:
+                    raise HyMT3TextLimitError("Local Hy-MT3 split deadline expired")
+                translations.append(call_hy_mt3_generate(system_prompt, [], part, deadline=split_deadline))
+                if time.monotonic() >= split_deadline:
+                    raise HyMT3TextLimitError("Local Hy-MT3 split deadline expired")
+        except RuntimeError:
+            raise HyMT3TextLimitError("Local Hy-MT3 could not translate all sections") from None
+        return "\n".join(translations)
 
 
 def call_translation_generate(system_prompt: str, history: list, user_text: str, mode: str = "translate") -> str:
@@ -893,13 +952,14 @@ class DelayedGroupReply:
             if self.finished:
                 return False
             elapsed = time.monotonic() - self.started
-            use_push = self.notice_attempted or elapsed >= DELAYED_NOTICE_SECONDS
+            cutoff = DELAYED_REPLY_CUTOFF if failure_message else DELAYED_NOTICE_SECONDS
+            use_push = self.notice_attempted or elapsed >= cutoff
             if text and use_push:
                 self._notify()
             self.finished = True
             self.timer.cancel()
         remaining = self.deadline - time.monotonic()
-        if remaining <= 0 or (use_push and not text):
+        if remaining <= 0 or (use_push and not text and not failure_message):
             return False
         if not text:
             text = failure_message or "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ"
@@ -1033,8 +1093,8 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
 
         if delayed_reply:
             delayed_reply.timer.start()
-            translated_text = call_hy_mt3_generate(
-                system_prompt, history_snapshot, query_text, deadline=delayed_reply.deadline,
+            translated_text = _translate_delayed_hy_mt3(
+                system_prompt, history_snapshot, query_text, delayed_reply.deadline,
             )
             if time.monotonic() >= delayed_reply.deadline:
                 delayed_reply.finish(None)

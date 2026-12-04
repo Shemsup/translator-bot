@@ -936,6 +936,99 @@ class TranslatorBotTest(unittest.TestCase):
         log.assert_not_called()
         self.assertEqual(translator_bot.chat_sessions_translate[SYNTHETIC_GROUP]["history"], [])
 
+    def test_delayed_split_recovers_once_and_sends_only_the_complete_translation(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        first = "请检查 No 3 商品（型号 A7，不要改色）。" + "请核对每项产品信息。" * 6
+        second = "通过的话由买家支付，不通过的话由供应商支付。"
+        source = first + "\n\n" + second
+        clock = Mock(return_value=0)
+        line = Mock()
+        push = Mock()
+        seen = []
+
+        def translate(prompt, history, text, *, deadline):
+            seen.append((text, deadline))
+            if text == source:
+                clock.return_value = 28
+                raise translator_bot.HyMT3TextLimitError("fixture length")
+            if text == first:
+                clock.return_value = 40
+                job.notify()
+                return "ตรวจสินค้า No 3 (รุ่น A7 ห้ามเปลี่ยนสี)"
+            clock.return_value = 72
+            return "ถ้าผ่าน ผู้ซื้อจ่าย\nถ้าไม่ผ่าน ผู้จัดหาจ่าย"
+
+        with patch.object(translator_bot.time, "monotonic", clock), \
+             patch.object(translator_bot.threading, "Timer"), \
+             patch.object(translator_bot, "line_bot_api", line), \
+             patch.object(translator_bot, "LineBotApi", return_value=push), \
+             patch.object(translator_bot, "call_hy_mt3_generate", side_effect=translate), \
+             patch.object(translator_bot, "enqueue_chat_log") as log:
+            job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
+            translator_bot.process_text_message("reply", SYNTHETIC_USER, source, SYNTHETIC_GROUP, job)
+
+        self.assertEqual(seen, [(source, 90), (first, 85), (second, 85)])
+        expected = "ตรวจสินค้า No 3 (รุ่น A7 ห้ามเปลี่ยนสี)\nถ้าผ่าน ผู้ซื้อจ่าย\nถ้าไม่ผ่าน ผู้จัดหาจ่าย"
+        line.reply_message.assert_called_once()
+        push.push_message.assert_called_once()
+        self.assertEqual(push.push_message.call_args.args[1].text, expected)
+        self.assertEqual(log.call_args.args[3], expected)
+
+    def test_delayed_split_failure_sends_only_advice_within_original_deadline(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        first = "请先检查样品。" + "请核对每项产品信息。" * 7
+        source = first + "\n\n检查完再告诉我。"
+        advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
+        for failure_time, raises, push_expected, model_calls in (
+                (65, True, True, 3), (85, False, True, 2), (90, False, False, 2)):
+            with self.subTest(failure_time=failure_time):
+                clock = Mock(return_value=0)
+                sender, push = Mock(), Mock()
+
+                def translate(_prompt, _history, text, **_kwargs):
+                    if text == source:
+                        raise translator_bot.HyMT3TextLimitError("fixture context")
+                    if text == first:
+                        clock.return_value = 40
+                        job.notify()
+                        if not raises:
+                            clock.return_value = failure_time
+                        return "แปลแค่ส่วนแรก"
+                    clock.return_value = failure_time
+                    raise RuntimeError("fixture unavailable")
+
+                with patch.object(translator_bot.time, "monotonic", clock), \
+                     patch.object(translator_bot.threading, "Timer"), \
+                     patch.object(translator_bot, "line_bot_api", sender), \
+                     patch.object(translator_bot, "LineBotApi", return_value=push), \
+                     patch.object(translator_bot, "call_hy_mt3_generate", side_effect=translate) as model, \
+                     patch.object(translator_bot, "enqueue_chat_log") as log:
+                    job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", None, 0)
+                    translator_bot.process_text_message("reply", SYNTHETIC_USER, source, SYNTHETIC_GROUP, job)
+                self.assertEqual(model.call_count, model_calls)
+                sender.reply_message.assert_called_once()
+                self.assertEqual(push.push_message.call_count, int(push_expected))
+                if push_expected:
+                    self.assertEqual(push.push_message.call_args.args[1].text, advice)
+                log.assert_not_called()
+                self.assertEqual(translator_bot.chat_sessions_translate[SYNTHETIC_GROUP]["history"], [])
+
+    def test_delayed_split_preserves_sentences_and_skips_unsafe_boundaries(self):
+        split = translator_bot._hy_mt3_split_chinese_message
+        self.assertEqual(split("检查商品（确认型号！编号 No. 3）。然后回复。"),
+                         ("检查商品（确认型号！编号 No. 3）。", "然后回复。"))
+        self.assertIsNone(split("通过的话买家支付。\n不通过的话厂家支付。"))
+        self.assertIsNone(split("请检查（编号。\n不要修改。"))
+        for text, failure in (("พรุ่งนี้ตรวจบ่อ แล้วบอกผม", translator_bot.HyMT3TextLimitError("limit")),
+                              ("先检查样品。再回复。", RuntimeError("unavailable")),
+                              ("短句。另一句。", translator_bot.HyMT3TextLimitError("limit"))):
+            with patch.object(translator_bot, "call_hy_mt3_generate", side_effect=failure) as model:
+                with self.assertRaises(type(failure)):
+                    translator_bot._translate_delayed_hy_mt3("", [], text, 90)
+                model.assert_called_once()
+
     def test_delayed_group_job_starts_one_model_call_and_never_sends_partial(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
