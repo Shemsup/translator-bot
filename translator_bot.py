@@ -768,13 +768,55 @@ _THAI_DIGIT_PATTERN = "|".join(_THAI_DIGITS)
 _THAI_NUMBER_PATTERN = rf"(?:(?:ยี่|{_THAI_DIGIT_PATTERN})?สิบ(?:เอ็ด|{_THAI_DIGIT_PATTERN})?|{_THAI_DIGIT_PATTERN})"
 
 
+def _hy_mt3_thai_integer(value):
+    if "สิบ" not in value:
+        return _THAI_DIGITS[value]
+    tens, ones = value.split("สิบ")
+    tens = 2 if tens == "ยี่" else _THAI_DIGITS.get(tens, 1)
+    ones = 1 if ones == "เอ็ด" else _THAI_DIGITS.get(ones, 0)
+    return 10 * tens + ones
+
+
+def _hy_mt3_normalize_written_quantities(text, language):
+    if language == "chinese":
+        digit = "".join(_CHINESE_DIGITS)
+        return re.sub(
+            rf"(?<![{digit}十百千万億亿])([{digit}])[点點]([{digit}]+)(?=\s*(?:公斤|千克|克|袋|元|度|米|升))",
+            lambda m: f"{_CHINESE_DIGITS[m[1]]}." + "".join(str(_CHINESE_DIGITS[c]) for c in m[2]),
+            text,
+        )
+
+    def complete_value(match, converted):
+        if match.string[:match.start()].rstrip().endswith(("สิบ", "ร้อย", "พัน", "หมื่น", "แสน", "ล้าน")):
+            return match[0]
+        return converted
+
+    unit = r"(?=\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|องศา|เมตร|ลิตร))"
+    whole = rf"({_THAI_NUMBER_PATTERN})"
+    text = re.sub(
+        whole + rf"\s*จุด\s*((?:(?:{_THAI_DIGIT_PATTERN})\s*)+)" + unit,
+        lambda m: complete_value(m, f"{_hy_mt3_thai_integer(m[1])}." + "".join(
+            str(_THAI_DIGITS[digit]) for digit in re.findall(_THAI_DIGIT_PATTERN, m[2])
+        )),
+        text,
+    )
+    return re.sub(
+        rf"({_THAI_DIGIT_PATTERN})ร้อย(?:{whole})?" + unit,
+        lambda m: complete_value(m, str(100 * _THAI_DIGITS[m[1]] + (_hy_mt3_thai_integer(m[2]) if m[2] else 0))),
+        text,
+    )
+
+
 def _hy_mt3_confident_numbers(text, language):
+    text = _hy_mt3_normalize_written_quantities(text, language)
     # Defer written decimals to the semantic check instead of reading a prefix or suffix.
     if language == "chinese":
         digit = "".join(_CHINESE_DIGITS)
-        text = re.sub(rf"[{digit}十百千万]+[点點][{digit}]+", " ", text)
+        text, written_decimals = re.subn(rf"[{digit}十百千万億亿]+[点點][{digit}]+", " ", text)
+        incomplete = bool(written_decimals or re.search(rf"[{digit}][百千万億亿]", text))
     else:
-        text = re.sub(rf"{_THAI_NUMBER_PATTERN}\s*จุด\s*(?:(?:{_THAI_DIGIT_PATTERN})\s*)+", " ", text)
+        text, written_decimals = re.subn(rf"{_THAI_NUMBER_PATTERN}\s*จุด\s*(?:(?:{_THAI_DIGIT_PATTERN})\s*)+", " ", text)
+        incomplete = bool(written_decimals or re.search(rf"(?:{_THAI_DIGIT_PATTERN})\s*(?:ร้อย|พัน|หมื่น|แสน|ล้าน)", text))
 
     half_suffix = (r"\s*(?:公斤|千克|克|袋|元|度|只|个|分钟|小时)\s*半" if language == "chinese"
                    else r"\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง)\s*ครึ่ง")
@@ -796,8 +838,11 @@ def _hy_mt3_confident_numbers(text, language):
     numbers = Counter()
 
     def record(value, start, end):
+        nonlocal incomplete
         value = with_sign_and_unit_half(value, start, end)
-        if value is not None:
+        if value is None:
+            incomplete = True
+        else:
             numbers[value] += 1
 
     for match in re.finditer(r"(?:(?<![A-Za-z\d])[-−])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text):
@@ -818,20 +863,15 @@ def _hy_mt3_confident_numbers(text, language):
         pattern = rf"(?:บ่อ(?:ที่|หมายเลข)?|หมายเลข)\s*({_THAI_NUMBER_PATTERN})|({_THAI_NUMBER_PATTERN})(?=\s*(?:ถุง|กิโลกรัม|กก\.|กรัม|บาท|หยวน|โมง|องศา|นาที|ชั่วโมง))"
         for match in re.finditer(pattern, text):
             if not match[1] and text[:match.start()].rstrip().endswith(("สิบ", "ร้อย", "พัน", "หมื่น", "แสน", "ล้าน")):
+                incomplete = True
                 continue
             value = match[1] or match[2]
-            if "สิบ" in value:
-                tens, ones = value.split("สิบ")
-                tens = 2 if tens == "ยี่" else _THAI_DIGITS.get(tens, 1)
-                ones = 1 if ones == "เอ็ด" else _THAI_DIGITS.get(ones, 0)
-                number = 10 * tens + ones
-            else:
-                number = _THAI_DIGITS[value]
+            number = _hy_mt3_thai_integer(value)
             if match[2]:
                 record(number, match.start(), match.end())
             else:
                 numbers[number] += 1
-    return numbers
+    return numbers, incomplete
 
 
 def _hy_mt3_translation_checks(source, translation):
@@ -842,9 +882,11 @@ def _hy_mt3_translation_checks(source, translation):
             return False
     except RuntimeError:
         return False
-    source_numbers = _hy_mt3_confident_numbers(source, source_language)
-    translated_numbers = _hy_mt3_confident_numbers(translation, translation_language)
-    if sum(source_numbers.values()) == sum(translated_numbers.values()) and source_numbers != translated_numbers:
+    source_numbers, source_incomplete = _hy_mt3_confident_numbers(source, source_language)
+    translated_numbers, translation_incomplete = _hy_mt3_confident_numbers(translation, translation_language)
+    if (not source_incomplete and not translation_incomplete
+            and sum(source_numbers.values()) == sum(translated_numbers.values())
+            and source_numbers != translated_numbers):
         return False
     for label in re.findall(r"(?<![A-Za-z0-9])(?:No\.?[ \t]*[0-9]+|AI|[A-Z][0-9]{1,5})(?![A-Za-z0-9])", source):
         if not re.search(r"(?<![A-Za-z0-9])" + re.escape(label) + r"(?![A-Za-z0-9])", translation):
@@ -867,7 +909,10 @@ def _hy_mt3_verify_translation(system_prompt, source, translation, deadline):
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
               "required": ["ok"], "additionalProperties": False}
     notes = _hy_mt3_relevant_glossary(system_prompt, source, language)
-    review_pair = {"source": source, "translation": translation}
+    review_pair = {
+        "source": _hy_mt3_normalize_written_quantities(source, language),
+        "translation": _hy_mt3_normalize_written_quantities(translation, "thai" if language == "chinese" else "chinese"),
+    }
     if notes:
         review_pair["approved_glossary"] = notes
     messages = [
