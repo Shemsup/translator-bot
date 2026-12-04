@@ -1084,7 +1084,7 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         source = first + "\n\n检查完再告诉我。"
         advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
         for failure_time, raises, push_expected, model_calls in (
-                (65, True, False, 3), (84, False, True, 2), (85, False, True, 2), (90, False, False, 2)):
+                (65, True, True, 3), (84, False, True, 2), (85, False, True, 2), (90, False, False, 2)):
             with self.subTest(failure_time=failure_time):
                 clock = Mock(return_value=0)
                 sender, push = Mock(), Mock()
@@ -1113,7 +1113,8 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                 sender.reply_message.assert_called_once()
                 self.assertEqual(push.push_message.call_count, int(push_expected))
                 if push_expected:
-                    self.assertEqual(push.push_message.call_args.args[1].text, advice)
+                    self.assertEqual(push.push_message.call_args.args[1].text,
+                                     "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ" if raises else advice)
                 log.assert_not_called()
                 self.assertEqual(translator_bot.chat_sessions_translate[SYNTHETIC_GROUP]["history"], [])
 
@@ -1191,13 +1192,59 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                      patch.object(translator_bot, "LineBotApi", return_value=push), \
                      patch.object(translator_bot, "call_hy_mt3_generate", side_effect=model) as generate, \
                      patch.object(translator_bot, "enqueue_chat_log") as log:
-                    job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", None, 0)
+                    job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
                     translator_bot.process_text_message("reply", SYNTHETIC_USER, "检查水温", SYNTHETIC_GROUP, job)
+                    self.assertFalse(job.finish("duplicate"))
                 generate.assert_called_once()
                 sender.reply_message.assert_called_once()
                 self.assertTrue(sender.reply_message.call_args.kwargs["notification_disabled"])
-                self.assertEqual(push.push_message.call_count, int(outcome != "truncated"))
+                push.push_message.assert_called_once()
+                if outcome == "truncated":
+                    message = push.push_message.call_args.args[1]
+                    self.assertIn("ระบบแปลขัดข้อง", message.text)
+                    self.assertEqual(message.quote_token, "quote")
                 self.assertEqual(log.call_count, int(outcome != "truncated"))
+
+    def test_verified_provider_failure_after_notice_is_reported_without_replay(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        for failure_at, rejected in ((41, False), (41, True), (90, False)):
+            with self.subTest(failure_at=failure_at, rejected=rejected):
+                clock = Mock(return_value=0)
+                reply, push = Mock(), Mock()
+                if rejected:
+                    error = RuntimeError("private fixture")
+                    error.status_code = 429
+                    push.push_message.side_effect = error
+
+                def fail(*args, **kwargs):
+                    clock.return_value = 40
+                    job.notify()
+                    clock.return_value = failure_at
+                    raise RuntimeError("private fixture")
+
+                with patch.object(translator_bot, "HY_MT3_VERIFY_TRANSLATIONS", True), \
+                     patch.object(translator_bot.time, "monotonic", clock), \
+                     patch.object(translator_bot.threading, "Timer"), \
+                     patch.object(translator_bot, "line_bot_api", reply), \
+                     patch.object(translator_bot, "LineBotApi", return_value=push), \
+                     patch.object(translator_bot, "_translate_delayed_hy_mt3", side_effect=fail), \
+                     patch.object(translator_bot, "append_session_turn") as history, \
+                     patch.object(translator_bot, "enqueue_chat_log") as log, \
+                     patch("builtins.print") as diagnostics:
+                    job = translator_bot.DelayedGroupReply("reply", SYNTHETIC_GROUP, "event", "quote", 0)
+                    translator_bot.process_text_message("reply", SYNTHETIC_USER, "检查水温", SYNTHETIC_GROUP, job)
+                    self.assertFalse(job.finish("duplicate"))
+                reply.reply_message.assert_called_once()
+                self.assertEqual(push.push_message.call_count, int(failure_at == 41))
+                history.assert_not_called()
+                log.assert_not_called()
+                report = str(diagnostics.call_args_list)
+                self.assertNotIn("private fixture", report)
+                if rejected:
+                    self.assertIn("method=push category=4xx elapsed_s=41", report)
+                if failure_at == 90:
+                    self.assertIn("status=deadline_expired elapsed_s=90", report)
 
     def test_signed_delayed_webhook_binds_quote_event_and_group(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"

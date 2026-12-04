@@ -609,6 +609,15 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
             )
             if retry:
                 style += " Re-read every source sentence and translate it in full without adding details."
+                if _hy_mt3_detect_target(user_text)[1] == "thai":
+                    style += (
+                        " Read informal Thai chat spellings as their intended common words. "
+                        "In natural Chinese, convey sentence-final particles and casual vocatives as tone; "
+                        "do not append a literal pronoun after a complete sentence. "
+                        "For example, เย็นแล้วนะเธอ is 已经傍晚了哦。 "
+                        "Keep pronouns that identify who acts or receives something. "
+                        "Preserve every time, number, and negation."
+                    )
             for messages in candidates:
                 messages[0]["content"] += style
         input_token_url = _hy_mt3_input_tokens_url(endpoint)
@@ -1252,7 +1261,10 @@ class DelayedGroupReply:
             self.finished = True
             self.timer.cancel()
         remaining = self.deadline - time.monotonic()
-        if remaining <= 0 or (use_push and not text and not failure_message):
+        if remaining <= 0:
+            print(f"event=line_reply status=deadline_expired elapsed_s={int(elapsed)}")
+            return False
+        if use_push and not text and not failure_message:
             return False
         if not text:
             text = failure_message or "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ"
@@ -1266,6 +1278,7 @@ class DelayedGroupReply:
                 client = LineBotApi(CHANNEL_ACCESS_TOKEN)
                 remaining = self.deadline - time.monotonic()
                 if remaining <= 0:
+                    print(f"event=line_reply status=deadline_expired elapsed_s={int(time.monotonic() - self.started)}")
                     return False
                 client.push_message(
                     self.group_id, message, retry_key=self.retry_key,
@@ -1275,8 +1288,12 @@ class DelayedGroupReply:
                 if time.monotonic() - self.started >= DELAYED_REPLY_CUTOFF:
                     return False
                 line_bot_api.reply_message(self.reply_token, message, timeout=(2, 3))
-        except Exception:
-            print("event=line_reply status=delayed_delivery_failed")
+        except Exception as error:
+            code = getattr(error, "status_code", None)
+            category = f"{code // 100}xx" if type(code) is int and 400 <= code <= 599 else "transport_or_sdk"
+            method = "push" if use_push else "reply"
+            print(f"event=line_reply status=delayed_delivery_failed method={method} "
+                  f"category={category} elapsed_s={int(time.monotonic() - self.started)}")
             return False
         return True
 
@@ -1430,7 +1447,7 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
         elif isinstance(e, HyMT3TextLimitError):
             advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
         if delayed_reply:
-            delayed_reply.finish(None, failure_message=advice)
+            delayed_reply.finish(None, failure_message=advice or "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ")
         elif verify_translation:
             _reply_verified_once(reply_token, advice or "❌ ระบบแปลขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งครับ")
         elif "user location is not supported" in str(e).lower():
