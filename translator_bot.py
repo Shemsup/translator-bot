@@ -905,9 +905,9 @@ _CHINESE_CONDITIONAL_PAYER = re.compile(
     r"(?P<role>采购方|买方|买家|供应商|销售部)付款(?=[。；;\s]|$)"
 )
 _THAI_CONDITIONAL_PAYER = re.compile(
-    r"(?m)^[ \t]*(?:[-•][ \t]*)?(?:แต่[ \t]*)?ถ้า(?:ผลตรวจ|ตรวจ)?(?P<negative>ไม่)?ผ่าน(?:การตรวจ(?:สอบ)?)?"
+    r"(?m)^[ \t]*(?:[-•][ \t]*)?(?:แต่[ \t]*)?(?:ถ้า|หาก)(?:ผลตรวจ|ตรวจ)?(?P<negative>ไม่)?ผ่าน(?:การตรวจ(?:สอบ)?)?"
     r"[ \t,:：]*(?P<role>ฝ่ายจัดซื้อ|ฝ่ายซื้อ|ผู้ซื้อ|ผู้จัดหา|ซัพพลายเออร์|ฝ่ายขาย|ห้องแล็บ|ห้องปฏิบัติการ)"
-    r"[ \t]*(?:เป็น(?:คน|ผู้)จ่าย|จ่าย)"
+    r"[ \t]*(?:เป็น(?:คน|ผู้))?(?:จ่าย|ชำระเงิน)"
 )
 _PAYER_ROLES = {
     "采购方": "buyer", "买方": "buyer", "买家": "buyer",
@@ -924,6 +924,21 @@ def _hy_mt3_conditional_payers(text, pattern):
         return {}
     roles = {bool(match["negative"]): _PAYER_ROLES[match["role"]] for match in matches}
     return roles if len(roles) == 2 else {}
+
+
+def _hy_mt3_repair_conditional_payers(source, translation):
+    expected = _hy_mt3_conditional_payers(source, _CHINESE_CONDITIONAL_PAYER)
+    actual = _hy_mt3_conditional_payers(translation, _THAI_CONDITIONAL_PAYER)
+    if not expected or not actual or expected == actual:
+        return None
+
+    names = {"buyer": "ผู้ซื้อ", "supplier": "ผู้จัดหา", "sales": "ฝ่ายขาย"}
+    for match in reversed(list(_THAI_CONDITIONAL_PAYER.finditer(translation))):
+        negative = bool(match["negative"])
+        if expected[negative] != actual[negative]:
+            start, end = match.span("role")
+            translation = translation[:start] + names[expected[negative]] + translation[end:]
+    return translation
 
 
 def _hy_mt3_translation_checks(source, translation):
@@ -1040,6 +1055,13 @@ def _translate_and_verify(system_prompt, history, source, deadline, delayed):
     else:
         result = call_hy_mt3_generate(system_prompt, history, source, deadline=translation_deadline, quality=True, allow_long_output=False)
     result = _hy_mt3_polish_verified_candidate(source, result)
+    repaired = _hy_mt3_repair_conditional_payers(source, result)
+    if repaired is not None:
+        if time.monotonic() >= review_deadline:
+            raise HyMT3VerificationError("Insufficient time for payer review")
+        if not _hy_mt3_verify_translation(system_prompt, source, repaired, review_deadline):
+            raise HyMT3VerificationError("Translation mismatch after payer repair")
+        return repaired
     if _hy_mt3_verify_translation(system_prompt, source, result, review_deadline):
         return result
     if translation_deadline - time.monotonic() < DELAYED_SPLIT_MIN_SECONDS_PER_PART:

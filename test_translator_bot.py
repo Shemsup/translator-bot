@@ -1516,6 +1516,32 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertEqual([call.args[2] for call in model.call_args_list], [source, "สองทุ่มแล้วนะเธอ"])
         self.assertEqual([call.args[1] for call in review.call_args_list], [source, source])
 
+    def test_payer_repair_reverifies_full_draft_before_single_delivery(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        source = "上午9点采样。检验通过的话由买方付款。金额120泰铢。检验未通过的话由供应商付款。金额120泰铢。禁止排水。"
+        wrong = "เก็บตัวอย่าง 9 โมง\nหากผ่าน ผู้จัดหาเป็นผู้ชำระเงิน 120 บาท\nหากไม่ผ่าน ผู้ซื้อเป็นผู้ชำระเงิน 120 บาท\nห้ามระบายน้ำ"
+        fixed = "เก็บตัวอย่าง 9 โมง\nหากผ่าน ผู้ซื้อเป็นผู้ชำระเงิน 120 บาท\nหากไม่ผ่าน ผู้จัดหาเป็นผู้ชำระเงิน 120 บาท\nห้ามระบายน้ำ"
+        self.assertFalse(translator_bot._hy_mt3_translation_checks(source, wrong))
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(source, fixed))
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted), \
+                 patch.object(translator_bot, "HY_MT3_VERIFY_TRANSLATIONS", True), \
+                 patch.object(translator_bot, "line_bot_api") as line, \
+                 patch.object(translator_bot, "call_hy_mt3_generate", return_value=wrong) as model, \
+                 patch.object(translator_bot, "_hy_mt3_verify_translation", return_value=accepted) as review, \
+                 patch.object(translator_bot, "append_session_turn") as history, \
+                 patch.object(translator_bot, "enqueue_chat_log") as log:
+                translator_bot.process_text_message("reply", SYNTHETIC_USER, source, SYNTHETIC_GROUP)
+                model.assert_called_once()
+                review.assert_called_once()
+                self.assertEqual(review.call_args.args[1:3], (source, fixed))
+                line.reply_message.assert_called_once()
+                expected = fixed if accepted else translator_bot.HY_MT3_VERIFICATION_FAILURE
+                self.assertEqual(line.reply_message.call_args.args[1].text, expected)
+                self.assertEqual(history.call_count, int(accepted))
+                self.assertEqual(log.call_count, int(accepted))
+
     def test_verified_message_retries_at_most_once_and_records_only_delivered_results(self):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
