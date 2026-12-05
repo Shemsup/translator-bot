@@ -944,14 +944,13 @@ def _hy_mt3_translation_checks(source, translation):
         return False
     if source_language == "chinese":
         expected = _hy_mt3_conditional_payers(source, _CHINESE_CONDITIONAL_PAYER)
-        if expected and source.count("通过") == 2:
-            matched = len(list(_THAI_CONDITIONAL_PAYER.finditer(translation)))
-            condition_cues = re.findall(
-                r"(?:ถ้า|หาก|กรณี)[^\n.!?。]{0,24}?ผ่าน", translation,
-            )
-            if matched == len(condition_cues):
+        other_source_terms = _CHINESE_CONDITIONAL_PAYER.sub("", source)
+        if expected and not re.search(r"通过|合格|达标|付款|支付|承担|负责", other_source_terms):
+            matched = list(_THAI_CONDITIONAL_PAYER.finditer(translation))
+            other_translation_terms = _THAI_CONDITIONAL_PAYER.sub("", translation)
+            if matched and not re.search(r"ผ่าน|เกณฑ์|รับผิดชอบ|ชำระ|จ่าย|ออกค่า", other_translation_terms):
                 translated = _hy_mt3_conditional_payers(translation, _THAI_CONDITIONAL_PAYER)
-                if matched == 1 or (translated and expected != translated):
+                if len(matched) == 1 or (translated and expected != translated):
                     return False
     source_numbers, source_incomplete = _hy_mt3_confident_numbers(source, source_language)
     translated_numbers, translation_incomplete = _hy_mt3_confident_numbers(translation, translation_language)

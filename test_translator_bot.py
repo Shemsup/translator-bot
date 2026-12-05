@@ -1428,6 +1428,18 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertTrue(translator_bot._hy_mt3_translation_checks(two_policies, translation))
         self.assertTrue(translator_bot._hy_mt3_translation_checks(current, mixed_wording))
 
+    def test_verified_payment_roles_defer_for_implicit_or_synonymous_conditions(self):
+        current = "每份检验费为120泰铢。检验通过的话由买家付款；检验不通过的话由供应商付款。"
+        amount = "ค่าตรวจชุดละ 120 บาท\n"
+        mixed = amount + "หากผ่าน ผู้ซื้อเป็นผู้ชำระเงิน\nผลตรวจไม่ผ่าน ซัพพลายเออร์รับผิดชอบค่าตรวจ"
+        two_policies = current + "旧规相反：合格时由供应商承担，不合格时由买家承担。"
+        translation = (
+            amount + "ผลตรวจผ่าน ผู้ซื้อรับผิดชอบค่าตรวจ\nผลตรวจไม่ผ่าน ผู้จัดหารับผิดชอบค่าตรวจ"
+            "\nกฎเดิมกลับกัน\nถ้าผ่าน ผู้จัดหาจ่าย\nถ้าไม่ผ่าน ผู้ซื้อจ่าย"
+        )
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(current, mixed))
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(two_policies, translation))
+
     def test_verified_uncertain_number_representation_goes_to_semantic_verifier(self):
         for source, translation in (
                 ("请准备105公斤。", "เตรียมหนึ่งร้อยห้ากิโลกรัม"),
