@@ -608,6 +608,9 @@ def call_hy_mt3_generate(system_prompt: str, history: list, user_text: str, mode
                 "Keep roles as roles unless an approved glossary says otherwise. "
                 "Preserve who requested what, facts versus hypothetical edits, and every question."
             )
+            payers = _hy_mt3_conditional_payers(user_text, _CHINESE_CONDITIONAL_PAYER)
+            if "supplier" in payers.values():
+                style += " For these payment conditions, 供应商 means supplier (ผู้จัดหา or ซัพพลายเออร์), not the sales department."
             if retry:
                 style += " Re-read every source sentence and translate it in full without adding details."
                 if _hy_mt3_detect_target(user_text)[1] == "thai":
@@ -897,6 +900,32 @@ def _hy_mt3_confident_numbers(text, language):
     return numbers, incomplete
 
 
+_CHINESE_CONDITIONAL_PAYER = re.compile(
+    r"(?:^|[。；;\n])[ \t]*检验(?P<negative>不|未)?通过的话由"
+    r"(?P<role>采购方|买方|买家|供应商|销售部)付款(?=[。；;\s]|$)"
+)
+_THAI_CONDITIONAL_PAYER = re.compile(
+    r"(?m)^[ \t]*(?:[-•][ \t]*)?(?:แต่[ \t]*)?ถ้า(?:ผลตรวจ|ตรวจ)?(?P<negative>ไม่)?ผ่าน(?:การตรวจ(?:สอบ)?)?"
+    r"[ \t,:：]*(?P<role>ฝ่ายจัดซื้อ|ฝ่ายซื้อ|ผู้ซื้อ|ผู้จัดหา|ซัพพลายเออร์|ฝ่ายขาย|ห้องแล็บ|ห้องปฏิบัติการ)"
+    r"[ \t]*(?:เป็น(?:คน|ผู้)จ่าย|จ่าย)"
+)
+_PAYER_ROLES = {
+    "采购方": "buyer", "买方": "buyer", "买家": "buyer",
+    "ฝ่ายจัดซื้อ": "buyer", "ฝ่ายซื้อ": "buyer", "ผู้ซื้อ": "buyer",
+    "供应商": "supplier", "ผู้จัดหา": "supplier", "ซัพพลายเออร์": "supplier",
+    "销售部": "sales", "ฝ่ายขาย": "sales",
+    "ห้องแล็บ": "lab", "ห้องปฏิบัติการ": "lab",
+}
+
+
+def _hy_mt3_conditional_payers(text, pattern):
+    matches = list(pattern.finditer(text))
+    if len(matches) != 2:
+        return {}
+    roles = {bool(match["negative"]): _PAYER_ROLES[match["role"]] for match in matches}
+    return roles if len(roles) == 2 else {}
+
+
 def _hy_mt3_translation_checks(source, translation):
     try:
         source_language = _hy_mt3_detect_target(source)[1]
@@ -905,6 +934,11 @@ def _hy_mt3_translation_checks(source, translation):
             return False
     except RuntimeError:
         return False
+    if source_language == "chinese":
+        expected = _hy_mt3_conditional_payers(source, _CHINESE_CONDITIONAL_PAYER)
+        translated = _hy_mt3_conditional_payers(translation, _THAI_CONDITIONAL_PAYER)
+        if expected and translated and expected != translated:
+            return False
     source_numbers, source_incomplete = _hy_mt3_confident_numbers(source, source_language)
     translated_numbers, translation_incomplete = _hy_mt3_confident_numbers(translation, translation_language)
     if (not source_incomplete and not translation_incomplete

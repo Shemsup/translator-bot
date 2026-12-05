@@ -1357,6 +1357,26 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
                                     ("还有两袋半。", "เหลือ 2 ถุง")):
             self.assertFalse(translator_bot._hy_mt3_translation_checks(source, translation))
 
+    def test_verified_payment_roles_are_bound_to_their_conditions(self):
+        source = "每份检验费为120泰铢。检验通过的话由买家付款；检验不通过的话由供应商付款。"
+        for buyer, supplier, expected in (
+            ("ฝ่ายจัดซื้อ", "ผู้จัดหา", True),
+            ("ผู้ซื้อ", "ซัพพลายเออร์", True),
+            ("ฝ่ายจัดซื้อ", "ฝ่ายขาย", False),
+            ("ห้องแล็บ", "ผู้จัดหา", False),
+            ("ผู้จัดหา", "ฝ่ายจัดซื้อ", False),
+        ):
+            with self.subTest(buyer=buyer, supplier=supplier):
+                translation = f"ค่าตรวจชุดละ 120 บาท\nถ้าผ่าน {buyer}เป็นคนจ่าย\nถ้าไม่ผ่านการตรวจ {supplier}จ่าย"
+                self.assertIs(translator_bot._hy_mt3_translation_checks(source, translation), expected)
+        sales_source = source.replace("供应商", "销售部")
+        sales = "ค่าตรวจชุดละ 120 บาท\nถ้าผ่าน ฝ่ายจัดซื้อจ่าย\nถ้าไม่ผ่าน ฝ่ายขายจ่าย"
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(sales_source, sales))
+        self.assertFalse(translator_bot._hy_mt3_translation_checks(sales_source, sales.replace("ฝ่ายขาย", "ผู้จัดหา")))
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(
+            source, "ค่าตรวจชุดละ 120 บาท หากผลออกมาดีผู้รับซื้อจะรับผิดชอบ ส่วนผลไม่ผ่านทางผู้ส่งของเป็นคนจ่าย",
+        ))
+
     def test_verified_uncertain_number_representation_goes_to_semantic_verifier(self):
         for source, translation in (
                 ("请准备105公斤。", "เตรียมหนึ่งร้อยห้ากิโลกรัม"),
