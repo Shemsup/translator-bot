@@ -1392,6 +1392,20 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             source, "\n".join(lines).replace("ผู้ซื้อ", "ผู้จัดหา"),
         ))
 
+    def test_verified_payment_roles_defer_when_policies_or_wording_do_not_align(self):
+        current = "每份检验费为120泰铢。检验通过的话由买家付款；检验不通过的话由供应商付款。"
+        two_policies = current + "旧规相反：通过由供应商承担，不通过由买家承担。"
+        translation = (
+            "ค่าตรวจชุดละ 120 บาท หากผ่านผู้ซื้อรับผิดชอบ หากไม่ผ่านซัพพลายเออร์รับผิดชอบ"
+            "\nกฎเดิมกลับกัน\nถ้าผ่าน ผู้จัดหาจ่าย\nถ้าไม่ผ่าน ผู้ซื้อจ่าย"
+        )
+        mixed_wording = (
+            "ค่าตรวจชุดละ 120 บาท\nหากผ่าน ผู้ซื้อจ่าย"
+            "\nหากไม่ผ่านซัพพลายเออร์รับผิดชอบ"
+        )
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(two_policies, translation))
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(current, mixed_wording))
+
     def test_verified_uncertain_number_representation_goes_to_semantic_verifier(self):
         for source, translation in (
                 ("请准备105公斤。", "เตรียมหนึ่งร้อยห้ากิโลกรัม"),
