@@ -1349,6 +1349,21 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertIn("抱卵 -> มีไข่ใต้ท้อง", translator_bot._hy_mt3_relevant_glossary("", egg_source, "chinese"))
         self.assertNotIn("มีมันที่หัว", str(translator_bot._hy_mt3_relevant_glossary("", egg_source, "chinese")))
 
+    def test_verified_prawn_repair_defers_negative_or_multiple_items(self):
+        cases = (
+            ("不带膏的母罗氏虾，有黏性组织的那种。",
+             "กุ้งก้ามกรามตัวเมียที่มีเนื้อเยื่อเหนียว ๆ แบบไม่มีมันที่หัว"),
+            ("想买带膏的母罗氏沼虾。另要肉质有韧性的母罗氏沼虾。",
+             "กุ้งก้ามกรามตัวเมียที่มีเนื้อเยื่อเหนียว ๆ\nกุ้งก้ามกรามตัวเมียที่มีเนื้อเยื่อเหนียว ๆ"),
+            ("想买带膏的母罗氏沼虾。另要抱卵的母罗氏虾。",
+             "กุ้งก้ามกรามตัวเมียที่มีเนื้อเยื่อเหนียว ๆ\nกุ้งก้ามกรามตัวเมียมีไข่ใต้ท้อง"),
+            ("罗氏沼虾和“Roger虾”是两种产品。",
+             "กุ้งก้ามกรามกับ “กุ้งโรเจอร์” เป็นผลิตภัณฑ์คนละชนิด"),
+        )
+        for source, draft in cases:
+            with self.subTest(source=source):
+                self.assertEqual(translator_bot._hy_mt3_polish_verified_candidate(source, draft), draft)
+
     def test_verified_numbers_support_words_digits_and_thousands_in_both_directions(self):
         fixtures = [
             ("检查一号池。", "ตรวจบ่อหมายเลข 1"),
@@ -1437,6 +1452,8 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
             amount + "ผลตรวจผ่าน ผู้ซื้อรับผิดชอบค่าตรวจ\nผลตรวจไม่ผ่าน ผู้จัดหารับผิดชอบค่าตรวจ"
             "\nกฎเดิมกลับกัน\nถ้าผ่าน ผู้จัดหาจ่าย\nถ้าไม่ผ่าน ผู้ซื้อจ่าย"
         )
+        paraphrase = amount + "หากผ่าน ผู้ซื้อเป็นผู้ชำระเงิน\nผลตรวจไม่ตรงมาตรฐาน ซัพพลายเออร์รับภาระค่าตรวจ"
+        self.assertTrue(translator_bot._hy_mt3_translation_checks(current, paraphrase))
         self.assertTrue(translator_bot._hy_mt3_translation_checks(current, mixed))
         self.assertTrue(translator_bot._hy_mt3_translation_checks(two_policies, translation))
 

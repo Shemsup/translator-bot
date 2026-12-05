@@ -428,7 +428,7 @@ def _hy_mt3_glossary_terms(side: str) -> list:
 
 
 _GIANT_PRAWN_TERM = re.compile(r"罗氏(?:沼)?虾")
-_PRAWN_HEAD_ROE_TERM = re.compile(r"带膏的?[公母]?罗氏(?:沼)?虾")
+_PRAWN_HEAD_ROE_TERM = re.compile(r"(?<![不没无未非])(?<!没有)带膏的?[公母]?罗氏(?:沼)?虾")
 
 
 def _hy_mt3_relevant_glossary(system_prompt: str, user_text: str, source_language: str) -> list:
@@ -944,11 +944,11 @@ def _hy_mt3_translation_checks(source, translation):
         return False
     if source_language == "chinese":
         expected = _hy_mt3_conditional_payers(source, _CHINESE_CONDITIONAL_PAYER)
-        other_source_terms = _CHINESE_CONDITIONAL_PAYER.sub("", source)
-        if expected and not re.search(r"通过|合格|达标|付款|支付|承担|负责", other_source_terms):
+        source_remainder = _CHINESE_CONDITIONAL_PAYER.sub("", source).strip(" 。；;\t\r\n")
+        if expected and re.fullmatch(r"(?:每份检验费为\d+泰铢)?", source_remainder):
             matched = list(_THAI_CONDITIONAL_PAYER.finditer(translation))
-            other_translation_terms = _THAI_CONDITIONAL_PAYER.sub("", translation)
-            if matched and not re.search(r"ผ่าน|เกณฑ์|รับผิดชอบ|ชำระ|จ่าย|ออกค่า", other_translation_terms):
+            remainder = _THAI_CONDITIONAL_PAYER.sub("", translation).strip()
+            if matched and re.fullmatch(r"(?:ค่าตรวจชุดละ +\d+ *บาท)?", remainder):
                 translated = _hy_mt3_conditional_payers(translation, _THAI_CONDITIONAL_PAYER)
                 if len(matched) == 1 or (translated and expected != translated):
                     return False
@@ -1034,13 +1034,15 @@ def _hy_mt3_verify_translation(system_prompt, source, translation, deadline):
 def _hy_mt3_polish_verified_candidate(source, translation):
     if _hy_mt3_detect_target(source)[1] != "chinese":
         return translation
-    if _GIANT_PRAWN_TERM.search(source):
-        translation = translation.replace("กุ้งโรเจอร์", "กุ้งก้ามกราม")
-    if _PRAWN_HEAD_ROE_TERM.search(source) and "抱卵" not in source:
-        translation = re.sub(
-            r"(กุ้งก้ามกราม(?:ตัวเมีย|ตัวผู้)?[ \t]*(?:ที่[ \t]*)?)มีเนื้อเยื่อเหนียว ๆ",
-            r"\1มีมันที่หัว", translation,
-        )
+    if (source.count("虾") == 1 and _GIANT_PRAWN_TERM.search(source)
+            and not re.search(r'["“”「」『』]', source)):
+        if translation.count("กุ้งโรเจอร์") == 1 and "กุ้งก้ามกราม" not in translation:
+            translation = translation.replace("กุ้งโรเจอร์", "กุ้งก้ามกราม")
+        if _PRAWN_HEAD_ROE_TERM.search(source) and translation.count("กุ้งก้ามกราม") == 1:
+            translation = re.sub(
+                r"(กุ้งก้ามกราม(?:ตัวเมีย|ตัวผู้)?[ \t]*(?:ที่[ \t]*)?)มีเนื้อเยื่อเหนียว ๆ",
+                r"\1มีมันที่หัว", translation,
+            )
     lines = []
     for line in translation.split("\n"):
         line = re.sub(r"แบบเหมือนเป๊ะ(?:[ๆ]+)?", "แบบเดียวกัน", line)
