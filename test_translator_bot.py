@@ -1327,6 +1327,28 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         self.assertEqual(translator_bot._hy_mt3_polish_verified_candidate("请确认 No 3。", draft), expected)
         self.assertEqual(translator_bot._hy_mt3_polish_verified_candidate("ช่วยยืนยันรุ่น", draft), draft)
 
+    def test_verified_prawn_terms_preserve_the_question_and_distinct_traits(self):
+        source = "想买带膏的母罗氏沼虾，今天有货吗？"
+        wrong = "อยากซื้อกุ้งโรเจอร์ตัวเมียที่มีเนื้อเยื่อเหนียว ๆ วันนี้มีของไหมครับ?"
+        correct = "อยากซื้อกุ้งก้ามกรามตัวเมียที่มีมันที่หัว วันนี้มีของไหมครับ?"
+        with patch.object(translator_bot, "call_hy_mt3_generate", return_value=wrong) as model, \
+             patch.object(translator_bot, "_hy_mt3_verify_translation", return_value=True) as review:
+            result = translator_bot._translate_and_verify(
+                "", [], source, translator_bot.time.monotonic() + 55, False,
+            )
+        self.assertEqual(result, correct)
+        model.assert_called_once()
+        self.assertEqual(review.call_args.args[1:3], (source, correct))
+        polish = translator_bot._hy_mt3_polish_verified_candidate
+        self.assertEqual(polish(source, correct), correct)
+        unrelated = " อีกชนิดหนึ่งมีเนื้อเยื่อเหนียว ๆ"
+        self.assertEqual(polish(source, wrong + unrelated), correct + unrelated)
+        egg_source = "抱卵的母罗氏虾还有货吗？"
+        egg_translation = "กุ้งก้ามกรามตัวเมียมีไข่ใต้ท้องยังมีของไหมครับ?"
+        self.assertEqual(polish(egg_source, egg_translation), egg_translation)
+        self.assertIn("抱卵 -> มีไข่ใต้ท้อง", translator_bot._hy_mt3_relevant_glossary("", egg_source, "chinese"))
+        self.assertNotIn("มีมันที่หัว", str(translator_bot._hy_mt3_relevant_glossary("", egg_source, "chinese")))
+
     def test_verified_numbers_support_words_digits_and_thousands_in_both_directions(self):
         fixtures = [
             ("检查一号池。", "ตรวจบ่อหมายเลข 1"),

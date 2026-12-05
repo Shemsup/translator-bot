@@ -427,12 +427,20 @@ def _hy_mt3_glossary_terms(side: str) -> list:
     return [side.strip()]
 
 
+_GIANT_PRAWN_TERM = re.compile(r"罗氏(?:沼)?虾")
+_PRAWN_HEAD_ROE_TERM = re.compile(r"带膏的?[公母]?罗氏(?:沼)?虾")
+
+
 def _hy_mt3_relevant_glossary(system_prompt: str, user_text: str, source_language: str) -> list:
     glossary_match = re.search(r"<glossary>\s*\n(.*?)\n</glossary>", system_prompt, re.DOTALL)
-    if not glossary_match:
-        return []
     relevant = []
-    for line in glossary_match.group(1).splitlines():
+    if source_language == "chinese" and _GIANT_PRAWN_TERM.search(user_text):
+        relevant.append("罗氏虾 / 罗氏沼虾 -> กุ้งก้ามกราม")
+        if _PRAWN_HEAD_ROE_TERM.search(user_text):
+            relevant.append("带膏 (on this prawn) -> มีมันที่หัว (not eggs under the abdomen)")
+        if "抱卵" in user_text:
+            relevant.append("抱卵 -> มีไข่ใต้ท้อง")
+    for line in glossary_match.group(1).splitlines() if glossary_match else ():
         if "=" not in line:
             continue
         thai_terms, chinese_terms = (part.strip() for part in line.split("=", 1))
@@ -1027,6 +1035,13 @@ def _hy_mt3_verify_translation(system_prompt, source, translation, deadline):
 def _hy_mt3_polish_verified_candidate(source, translation):
     if _hy_mt3_detect_target(source)[1] != "chinese":
         return translation
+    if _GIANT_PRAWN_TERM.search(source):
+        translation = translation.replace("กุ้งโรเจอร์", "กุ้งก้ามกราม")
+    if _PRAWN_HEAD_ROE_TERM.search(source) and "抱卵" not in source:
+        translation = re.sub(
+            r"(กุ้งก้ามกราม(?:ตัวเมีย|ตัวผู้)?[ \t]*(?:ที่[ \t]*)?)มีเนื้อเยื่อเหนียว ๆ",
+            r"\1มีมันที่หัว", translation,
+        )
     lines = []
     for line in translation.split("\n"):
         line = re.sub(r"แบบเหมือนเป๊ะ(?:[ๆ]+)?", "แบบเดียวกัน", line)
