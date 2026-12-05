@@ -1351,6 +1351,10 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
 
     def test_verified_prawn_repair_defers_negative_or_multiple_items(self):
         cases = (
+            ("带膏的母罗氏虾，有黏性组织的那种，今天有货吗？",
+             "กุ้งก้ามกรามตัวเมียที่มีเนื้อเยื่อเหนียว ๆ แบบมีมันที่หัว วันนี้มีของไหมครับ?"),
+            ("不要带膏的母罗氏虾，要肉质有韧性的。",
+             "ไม่เอาแบบมีมันที่หัว เอากุ้งก้ามกรามตัวเมียที่มีเนื้อเยื่อเหนียว ๆ"),
             ("不带膏的母罗氏虾，有黏性组织的那种。",
              "กุ้งก้ามกรามตัวเมียที่มีเนื้อเยื่อเหนียว ๆ แบบไม่มีมันที่หัว"),
             ("想买带膏的母罗氏沼虾。另要肉质有韧性的母罗氏沼虾。",
@@ -1362,7 +1366,14 @@ with patch.object(bot.requests, 'post', side_effect=TimeoutError('fixture')) as 
         )
         for source, draft in cases:
             with self.subTest(source=source):
-                self.assertEqual(translator_bot._hy_mt3_polish_verified_candidate(source, draft), draft)
+                with patch.object(translator_bot, "call_hy_mt3_generate", return_value=draft), \
+                     patch.object(translator_bot, "_hy_mt3_verify_translation", return_value=True) as review:
+                    result = translator_bot._translate_and_verify(
+                        "", [], source, translator_bot.time.monotonic() + 55, False,
+                    )
+                self.assertEqual(result, draft)
+                review.assert_called_once()
+                self.assertEqual(review.call_args.args[1:3], (source, draft))
 
     def test_verified_numbers_support_words_digits_and_thousands_in_both_directions(self):
         fixtures = [

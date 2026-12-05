@@ -429,6 +429,10 @@ def _hy_mt3_glossary_terms(side: str) -> list:
 
 _GIANT_PRAWN_TERM = re.compile(r"罗氏(?:沼)?虾")
 _PRAWN_HEAD_ROE_TERM = re.compile(r"(?<![不没无未非])(?<!没有)带膏的?[公母]?罗氏(?:沼)?虾")
+_PRAWN_HEAD_ROE_REQUEST = re.compile(
+    r"(?:我?(?:想|要)买)?带膏的?[公母]?罗氏(?:沼)?虾"
+    r"(?:[，,]?(?:今天)?(?:还)?有货吗)?[？?。]?"
+)
 
 
 def _hy_mt3_relevant_glossary(system_prompt: str, user_text: str, source_language: str) -> list:
@@ -1038,7 +1042,9 @@ def _hy_mt3_polish_verified_candidate(source, translation):
             and not re.search(r'["“”「」『』]', source)):
         if translation.count("กุ้งโรเจอร์") == 1 and "กุ้งก้ามกราม" not in translation:
             translation = translation.replace("กุ้งโรเจอร์", "กุ้งก้ามกราม")
-        if _PRAWN_HEAD_ROE_TERM.search(source) and translation.count("กุ้งก้ามกราม") == 1:
+        if (_PRAWN_HEAD_ROE_REQUEST.fullmatch(source.strip())
+                and translation.count("กุ้งก้ามกราม") == 1
+                and "มันที่หัว" not in translation):
             translation = re.sub(
                 r"(กุ้งก้ามกราม(?:ตัวเมีย|ตัวผู้)?[ \t]*(?:ที่[ \t]*)?)มีเนื้อเยื่อเหนียว ๆ",
                 r"\1มีมันที่หัว", translation,
