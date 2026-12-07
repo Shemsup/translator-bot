@@ -1,5 +1,6 @@
 import os
 import threading
+import sqlite3
 import time
 import re
 import requests
@@ -17,6 +18,45 @@ from googleapiclient.http import MediaIoBaseUpload
 
 from collections import deque
 import sys
+
+from contextvars import ContextVar
+from functools import partial
+from pathlib import Path
+from ops.activity_monitor import ActivityState, eligible as eligible_activity_event
+
+activity_error = ContextVar("activity_error", default=False)
+
+
+def _activity_scope(event):
+    path = os.environ.get("LINE_ACTIVITY_STATE", "")
+    if not path or not Path(path).is_absolute():
+        return None
+    groups = {entry.strip() for entry in ALLOWED_USER_ID.split(",") if entry.strip().startswith("C")}
+    if eligible_activity_event(event, groups, time.time()):
+        return ActivityState(path)
+    return None
+
+
+def _run_activity(state, target, *args):
+    window = None
+    error_token = activity_error.set(False)
+    try:
+        if state:
+            try:
+                window = state.begin()
+            except (OSError, sqlite3.Error):
+                print("event=activity status=unavailable")
+        return target(*args)
+    except Exception:
+        activity_error.set(True)
+        raise
+    finally:
+        if window:
+            try:
+                state.finish(window, failed=activity_error.get())
+            except (OSError, sqlite3.Error):
+                print("event=activity status=unavailable")
+        activity_error.reset(error_token)
 
 app = Flask(__name__)
 
@@ -557,10 +597,12 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
         if delivered:
             print("✅ ประมวลผลและส่งข้อความผ่าน LINE สำเร็จ")
         else:
+            activity_error.set(True)
             print("⚠️ ประมวลผลสำเร็จ แต่ส่งข้อความผ่าน LINE ล้มเหลว")
             
         enqueue_chat_log(user_id, target, query_text, translated_text, mode="explain" if is_explain_mode else "translate")
     except Exception as e:
+        activity_error.set(True)
         print(f"❌ Error during Gemini processing: {e}")
         if "user location is not supported" in str(e).lower():
             reply_to_line(reply_token, "⚠️ เครือข่ายเซิร์ฟเวอร์แปลภาษาขัดข้องชั่วคราว กรุณาส่งข้อความนี้อีกครั้งครับ", target_id=target)
@@ -692,7 +734,7 @@ def upload_to_gas_with_retry(filename: str, file_bytes: bytes, max_retries: int 
 image_batch_lock = threading.Lock()
 active_image_batches = {}
 
-def enqueue_image_message(reply_token: str, user_id: str, message_id: str, target_id: str):
+def enqueue_image_message(reply_token: str, user_id: str, message_id: str, target_id: str, activity=None):
     target = target_id or user_id
     if not is_user_allowed(user_id, target_id):
         print(f"❌ Blocked image from unauthorized User ID: {user_id}")
@@ -706,6 +748,8 @@ def enqueue_image_message(reply_token: str, user_id: str, message_id: str, targe
             }
 
         batch = active_image_batches[target]
+        if activity is not None:
+            batch["activity"] = activity
         batch["items"].append({
             "message_id": message_id,
             "reply_token": reply_token,
@@ -729,7 +773,10 @@ def process_image_batch(target_id: str):
     if not batch or not batch["items"]:
         return
 
-    items = batch["items"]
+    return _run_activity(batch.get("activity"), _process_image_items, target_id, batch["items"])
+
+
+def _process_image_items(target_id, items):
     total_count = len(items)
     print(f"📦 เริ่มประมวลผลชุดรูปภาพ {total_count} รูป สำหรับ Target: {target_id}...")
 
@@ -760,6 +807,7 @@ def process_image_batch(target_id: str):
             success_count += 1
         except Exception as e:
             print(f"❌ ({idx}/{total_count}) อัปโหลดรูป {msg_id} ล้มเหลว: {e}")
+            activity_error.set(True)
             failed_items.append(msg_id)
 
     # 4. ส่งข้อความสรุปผลกลับไปยัง LINE เพียง 1 ข้อความ (ไม่รกแชท และประหยัดโควตา Push Message)
@@ -803,6 +851,7 @@ def process_file_message(reply_token: str, user_id: str, message_id: str, origin
         print(f"✅ อัปโหลดไฟล์เอกสาร {safe_filename} ผ่าน GAS WebApp สำเร็จ! (File ID: {res_data.get('id')})")
         reply_to_line(reply_token, f"ได้รับเอกสาร \"{safe_filename}\" บันทึกเข้าระบบฟาร์มกุ้งเรียบร้อยครับ 📁", target_id=target)
     except Exception as e:
+        activity_error.set(True)
         print(f"❌ เกิดข้อผิดพลาดในการอัปโหลดไฟล์: {e}")
         reply_to_line(reply_token, f"❌ เกิดข้อผิดพลาดในการบันทึกเอกสาร: {e}", target_id=target)
 
@@ -863,7 +912,9 @@ def handle_text_message(event):
         print("ℹ️ ข้อความว่างเปล่าหลังเคลียร์ @mention จึงข้ามการแปล")
         return
         
-    thread = threading.Thread(target=process_text_message, args=(reply_token, user_id, text, target_id))
+    activity = _activity_scope(event) if text.strip() else None
+    thread = threading.Thread(target=partial(_run_activity, activity, process_text_message),
+                              args=(reply_token, user_id, text, target_id))
     thread.start()
 
 @handler.add(MessageEvent, message=ImageMessage)
@@ -874,7 +925,11 @@ def handle_image_message(event):
     reply_token = event.reply_token
     
     print(f"📸 ได้รับข้อความภาพ ID: {message_id} จาก User: {user_id} (Target: {target_id})")
-    enqueue_image_message(reply_token, user_id, message_id, target_id)
+    activity = _activity_scope(event)
+    if activity is None:
+        enqueue_image_message(reply_token, user_id, message_id, target_id)
+    else:
+        enqueue_image_message(reply_token, user_id, message_id, target_id, activity)
 
 @handler.add(MessageEvent, message=FileMessage)
 def handle_file_message(event):
@@ -885,7 +940,8 @@ def handle_file_message(event):
     reply_token = event.reply_token
 
     print(f"📄 ได้รับไฟล์เอกสาร {original_filename} จาก User: {user_id} (Target: {target_id})")
-    thread = threading.Thread(target=process_file_message, args=(reply_token, user_id, message_id, original_filename, target_id))
+    thread = threading.Thread(target=partial(_run_activity, _activity_scope(event), process_file_message),
+                              args=(reply_token, user_id, message_id, original_filename, target_id))
     thread.start()
 
 # ============================================================
