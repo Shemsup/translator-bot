@@ -54,17 +54,22 @@ class ActivityState:
         fd = os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         with closing(self._connection()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS activity (
                 slot INTEGER PRIMARY KEY CHECK(slot=1), window TEXT,
                 expires INTEGER, processing INTEGER, failures INTEGER, notified INTEGER)""")
-            db.execute("""INSERT INTO activity VALUES(1,?,?,1,0,0)
-                ON CONFLICT(slot) DO UPDATE SET
-                window=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN excluded.window ELSE activity.window END,
-                processing=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN 1 ELSE activity.processing+1 END,
-                failures=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN 0 ELSE activity.failures END,
-                notified=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN 0 ELSE activity.notified END,
-                expires=excluded.expires""", (window, expires, now, now, now, now))
-            return db.execute("SELECT window FROM activity WHERE slot=1").fetchone()["window"]
+            db.execute("""CREATE TABLE IF NOT EXISTS activity_delivery (
+                slot INTEGER PRIMARY KEY CHECK(slot=1), window TEXT NOT NULL, attempts INTEGER NOT NULL)""")
+            current = db.execute("""SELECT activity.window FROM activity
+                LEFT JOIN activity_delivery ON activity_delivery.window=activity.window
+                WHERE activity.slot=1 AND activity.expires>? AND (
+                    activity.processing>0 OR (activity.notified=0 AND activity_delivery.window IS NULL)
+                )""", (now,)).fetchone()
+            if current is not None:
+                db.execute("UPDATE activity SET processing=processing+1, expires=? WHERE slot=1", (expires,))
+                return current["window"]
+            db.execute("INSERT OR REPLACE INTO activity VALUES(1,?,?,1,0,0)", (window, expires))
+            return window
 
     def finish(self, window, failed=False):
         with closing(self._connection()) as db, db:
@@ -99,8 +104,6 @@ class ActivityState:
             return None
         window = event["data"]["window"]
         with closing(self._connection()) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS activity_delivery (
-                slot INTEGER PRIMARY KEY CHECK(slot=1), window TEXT NOT NULL, attempts INTEGER NOT NULL)""")
             reserved = db.execute("""INSERT INTO activity_delivery
                 SELECT 1,window,1 FROM activity
                 WHERE slot=1 AND window=? AND expires>? AND notified=0
@@ -114,7 +117,10 @@ class ActivityState:
 
 
 def relay_pending(state, transport):
-    event = state.reserve_delivery()
+    try:
+        event = state.reserve_delivery()
+    except (OSError, sqlite3.Error):
+        return "unavailable"
     if event is None:
         return "skipped"
     window = event["data"]["window"]
@@ -124,7 +130,10 @@ def relay_pending(state, transport):
         return "unconfirmed"
     if accepted is not True:
         return "unconfirmed"
-    return "acknowledged" if state.acknowledge(window) else "accepted"
+    try:
+        return "acknowledged" if state.acknowledge(window) else "accepted"
+    except (OSError, sqlite3.Error):
+        return "accepted_unrecorded"
 
 
 def observe_window(state, window, *, clock=time.monotonic, sleep=time.sleep, budget=120):

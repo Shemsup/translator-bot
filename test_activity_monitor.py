@@ -70,6 +70,35 @@ class ActivityMonitorTest(unittest.TestCase):
             self.assertEqual(observe_window(state,window,clock=lambda:elapsed[0],sleep=sleep),{'status':'failure','count':1,'processing':0})
             self.assertEqual(elapsed[0],6)
 
+    def test_old_acceptance_cannot_acknowledge_reopened_burst(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = ActivityState(Path(directory) / "state.sqlite", lambda: 1000)
+            old = state.begin()
+            reopened = []
+
+            def receiver(_):
+                state.finish(old)
+                self.assertEqual(observe_window(state, old), {"status": "drained"})
+                reopened.append(state.begin())
+                return True
+
+            self.assertEqual(relay_pending(state, receiver), "accepted")
+            self.assertNotEqual(reopened[0], old)
+            self.assertEqual(state.pending_event()["data"]["window"], reopened[0])
+            self.assertEqual(state.snapshot()["processing"], 1)
+
+    def test_relay_fails_closed_during_first_create_and_recovers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite"
+            path.touch()
+            state = ActivityState(path, lambda: 1000)
+            transport = unittest.mock.Mock(return_value=True)
+            self.assertEqual(relay_pending(state, transport), "unavailable")
+            transport.assert_not_called()
+            state.begin()
+            self.assertEqual(relay_pending(state, transport), "acknowledged")
+            transport.assert_called_once()
+
     def test_relay_restart_after_lost_acceptance_acknowledges_once(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.sqlite"
