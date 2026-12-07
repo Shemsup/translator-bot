@@ -70,9 +70,9 @@ class ObserverClaims:
         owner = uuid4().hex
         if not self.state.path.is_file():
             return {"status": "inactive"}
-        now = int(self.clock())
         with closing(self.state._connection()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            now = int(self.clock())
             current = db.execute("SELECT expires, processing, failures FROM activity WHERE window=?",
                                  (window,)).fetchone()
             if not current or now >= current["expires"]:
@@ -92,8 +92,9 @@ class ObserverClaims:
             return {"status": "duplicate"}
 
         result = observe(self.state, window)
-        now = int(self.clock())
         with closing(self.state._connection()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = int(self.clock())
             completed = db.execute("""UPDATE observer_claims SET completed=1
                 WHERE window=? AND owner=? AND completed=0 AND lease>?""",
                 (window, owner, now)).rowcount

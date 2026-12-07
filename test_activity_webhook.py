@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ops.activity_monitor import ActivityState, relay_pending
 from ops.activity_webhook import ObserverClaims, OpenBotTransport, consume_activity, signed_request
@@ -88,3 +88,49 @@ class ActivityWebhookTest(unittest.TestCase):
         self.now += 30
         self.assertEqual(consume_activity(claims, self.event, observe), {"status": "inactive"})
         observe.assert_called_once()
+
+    def check_clock_crossing_at_lock(self, transaction, boundary):
+        connect = self.state._connection
+        lock_attempts = 0
+
+        class Connection:
+            def __init__(self):
+                self.db = connect()
+
+            def __enter__(self):
+                self.db.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.db.__exit__(*args)
+
+            def close(self):
+                self.db.close()
+
+            def execute(self, sql, *args):
+                nonlocal lock_attempts
+                if sql == "BEGIN IMMEDIATE":
+                    lock_attempts += 1
+                    if lock_attempts == transaction:
+                        self_outer.now += boundary
+                return self.db.execute(sql, *args)
+
+        self_outer = self
+        observer = Mock(return_value={"status": "deadline"})
+        claims = ObserverClaims(self.state, self.clock)
+        with patch.object(self.state, "_connection", Connection):
+            result = consume_activity(claims, self.event, observer)
+        return result, observer
+
+    def test_waiting_for_admission_lock_can_expire_window(self):
+        result, observer = self.check_clock_crossing_at_lock(transaction=1, boundary=180)
+        self.assertEqual(result, {"status": "inactive"})
+        observer.assert_not_called()
+
+    def test_waiting_for_completion_lock_can_expire_lease(self):
+        result, observer = self.check_clock_crossing_at_lock(transaction=2, boundary=150)
+        self.assertEqual(result, {"status": "lease_lost"})
+        observer.assert_called_once()
+        claims = ObserverClaims(self.state, self.clock)
+        self.assertEqual(consume_activity(claims, self.event, observer), {"status": "deadline"})
+        self.assertEqual(observer.call_count, 2)
