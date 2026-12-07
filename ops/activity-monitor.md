@@ -1,0 +1,15 @@
+# SHE-18 Activity-only monitoring candidate
+
+Opt-in local producer. Set an absolute LINE_ACTIVITY_STATE path in an owner-only local directory only after an approved release. The current Mac supervisor and KeepAlive are unchanged. This producer starts no OpenBot polling, health request, synthetic message or transport.
+
+The LINE SDK verifies the signature before invoking registered callbacks. Accept activity only for explicitly allowed groups, active mode, a fresh timestamp, a webhook event identifier and explicit non-redelivery status. Empty text and non-admitted delayed work are rejected. Images open activity only when a nonempty accepted batch processes. Health, diagnostics, empty callbacks, standby and disallowed groups do not produce a signal. Tests use fixture credentials and stubs. Do not send synthetic messages with the real signing key and activity enabled; a fabricated event signed by the production key is indistinguishable at this boundary.
+
+The private SQLite file stores one window, with a random monitor ID, expiration, aggregate processing/failures and a notified bit. No LINE IDs, message data or tokens are persisted. The bounded in-process duplicate table stores short-lived digests only and is not persisted. LINE-marked retry deliveries are excluded. Restart retains an unacknowledged fresh window; a replay missing LINE's flag after process restart can still affect the aggregate but coalesces into the existing fresh window. A crash can leave processing nonzero until expiry. Failures cover instrumented provider/delivery/upload paths and uncaught handler exceptions, not all incidents.
+
+## Proposed event delivery
+
+A pending event is translator.activity.opened with the random window in data. Connect a locally owned event relay after actual usage, with bounded deferred retry while the window is live and startup replay for an unexpired pending record only. Use the window as receiver idempotency key and acknowledge after confirmed acceptance. Transport retry ambiguity cannot promise exactly-once without receiver dedupe. A burst extends the same window until three minutes after recent activity. An active-only monitor reads the aggregate and ends when processing is zero or the window expires. Existing incident/recovery and notification dedupe must remain responsible for outward notifications. No idle timer, provider cron or agent polling.
+
+OpenBot supports signed webhook routines, but creation needs a person-started turn and exposes the exact request format after configuration. No routine, webhook URL or secret is provisioned here. Verify signing/filter format, key provisioning through host settings, receiver dedupe, and a fake transport before enabling. No production logs, LINE conversation or payloads are needed.
+
+If the bot or ingress dies before receiving an event, this producer cannot see attempted use. Detecting that case without idle probing would require an independently available ingress that checks signature and group authorization before discarding request data; that is a later architecture choice.
