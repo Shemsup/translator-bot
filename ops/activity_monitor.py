@@ -2,14 +2,15 @@
 
 import hashlib
 import os
-import threading
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
 WINDOW_SECONDS = 180
+MAX_DELIVERY_ATTEMPTS = 2
 _seen = {}
 _seen_lock = threading.Lock()
 
@@ -58,10 +59,10 @@ class ActivityState:
                 expires INTEGER, processing INTEGER, failures INTEGER, notified INTEGER)""")
             db.execute("""INSERT INTO activity VALUES(1,?,?,1,0,0)
                 ON CONFLICT(slot) DO UPDATE SET
-                window=CASE WHEN activity.expires<=? THEN excluded.window ELSE activity.window END,
-                processing=CASE WHEN activity.expires<=? THEN 1 ELSE activity.processing+1 END,
-                failures=CASE WHEN activity.expires<=? THEN 0 ELSE activity.failures END,
-                notified=CASE WHEN activity.expires<=? THEN 0 ELSE activity.notified END,
+                window=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN excluded.window ELSE activity.window END,
+                processing=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN 1 ELSE activity.processing+1 END,
+                failures=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN 0 ELSE activity.failures END,
+                notified=CASE WHEN activity.expires<=? OR (activity.notified=1 AND activity.processing=0) THEN 0 ELSE activity.notified END,
                 expires=excluded.expires""", (window, expires, now, now, now, now))
             return db.execute("SELECT window FROM activity WHERE slot=1").fetchone()["window"]
 
@@ -71,13 +72,13 @@ class ActivityState:
                           WHERE slot=1 AND window=? AND expires>?""",
                        (int(failed), window, int(self.clock())))
 
-    def snapshot(self):
+    def snapshot(self, *, include_expired=False):
         if not self.path.is_file():
             return None
         with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
             db.row_factory = sqlite3.Row
-            row = db.execute("SELECT window,expires,processing,failures,notified FROM activity WHERE expires>?",
-                             (int(self.clock()),)).fetchone()
+            row = db.execute("SELECT window,expires,processing,failures,notified FROM activity WHERE (? OR expires>?)",
+                             (include_expired, int(self.clock()))).fetchone()
             return dict(row) if row else None
 
     def pending_event(self):
@@ -92,21 +93,60 @@ class ActivityState:
                 AND notified=0 AND expires>?""", (window, int(self.clock()))).rowcount == 1
 
 
+    def reserve_delivery(self):
+        event = self.pending_event()
+        if not event:
+            return None
+        window = event["data"]["window"]
+        with closing(self._connection()) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS activity_delivery (
+                slot INTEGER PRIMARY KEY CHECK(slot=1), window TEXT NOT NULL, attempts INTEGER NOT NULL)""")
+            reserved = db.execute("""INSERT INTO activity_delivery
+                SELECT 1,window,1 FROM activity
+                WHERE slot=1 AND window=? AND expires>? AND notified=0
+                    AND (processing>0 OR failures>0)
+                ON CONFLICT(slot) DO UPDATE SET window=excluded.window,
+                    attempts=CASE WHEN activity_delivery.window=excluded.window
+                        THEN activity_delivery.attempts+1 ELSE 1 END
+                WHERE activity_delivery.window<>excluded.window OR activity_delivery.attempts<?""",
+                (window, int(self.clock()), MAX_DELIVERY_ATTEMPTS)).rowcount
+        return event if reserved else None
+
+
+def relay_pending(state, transport):
+    event = state.reserve_delivery()
+    if event is None:
+        return "skipped"
+    window = event["data"]["window"]
+    try:
+        accepted = transport(event)
+    except Exception:
+        return "unconfirmed"
+    if accepted is not True:
+        return "unconfirmed"
+    return "acknowledged" if state.acknowledge(window) else "accepted"
+
+
 def observe_window(state, window, *, clock=time.monotonic, sleep=time.sleep, budget=120):
     if not isinstance(window, str) or len(window) != 32 or any(c not in "0123456789abcdef" for c in window):
         raise ValueError("Invalid activity window")
     deadline = clock() + budget
     while True:
-        snapshot = state.snapshot()
+        snapshot = state.snapshot(include_expired=True)
         if not snapshot or snapshot["window"] != window:
             return {"status":"inactive"}
-        if snapshot["failures"] > 0:
-            return {"status":"failure","count":snapshot["failures"]}
+        if snapshot["failures"] > 0 and (
+                snapshot["processing"] == 0 or snapshot["expires"] <= int(state.clock())):
+            return {"status": "failure", "count": snapshot["failures"],
+                    "processing": snapshot["processing"]}
+        if snapshot["expires"] <= int(state.clock()):
+            return {"status": "expired", "processing": snapshot["processing"]}
         if snapshot["processing"] == 0:
             return {"status":"drained"}
         remaining = deadline - clock()
         if remaining <= 0:
-            return {"status":"processing","count":snapshot["processing"]}
+            return {"status": "deadline", "processing": snapshot["processing"],
+                    "failures": snapshot["failures"]}
         sleep(min(5,remaining))
 
 

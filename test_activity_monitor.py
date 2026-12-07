@@ -11,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import translator_bot as bot
-from ops.activity_monitor import ActivityState, WINDOW_SECONDS, observe_window
+from ops.activity_monitor import ActivityState, WINDOW_SECONDS, observe_window, relay_pending
 
 
 class InlineThread:
@@ -61,14 +61,67 @@ class ActivityMonitorTest(unittest.TestCase):
             self.assertEqual(elapsed[0],0)
             window=state.begin()
             self.assertEqual(observe_window(state,window,clock=lambda:elapsed[0],sleep=sleep,budget=6),
-                {'status':'processing','count':1})
+                {'status':'deadline','processing':1,'failures':0})
             self.assertEqual(elapsed[0],6)
             state.finish(window)
             self.assertEqual(observe_window(state,window,clock=lambda:elapsed[0],sleep=sleep),{'status':'drained'})
             self.assertEqual(state.begin(),window)
             state.finish(window,failed=True)
-            self.assertEqual(observe_window(state,window,clock=lambda:elapsed[0],sleep=sleep),{'status':'failure','count':1})
+            self.assertEqual(observe_window(state,window,clock=lambda:elapsed[0],sleep=sleep),{'status':'failure','count':1,'processing':0})
             self.assertEqual(elapsed[0],6)
+
+    def test_relay_restart_after_lost_acceptance_acknowledges_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite"
+            queue = Path(directory) / "accepted"
+            state = ActivityState(path, lambda: 1000)
+            window = state.begin()
+            calls = []
+
+            def receiver(event):
+                self.assertEqual(event, {"type": "translator.activity.opened", "data": {"window": window}})
+                self.assertIsNotNone(state.pending_event())
+                calls.append(window)
+                try:
+                    with queue.open("x") as accepted:
+                        accepted.write(window)
+                except FileExistsError:
+                    self.assertEqual(queue.read_text(), window)
+                    return True
+                raise TimeoutError("Simulated response loss after acceptance")
+
+            self.assertEqual(relay_pending(state, receiver), "unconfirmed")
+            restarted = ActivityState(path, lambda: 1000)
+            self.assertEqual(relay_pending(restarted, receiver), "acknowledged")
+            self.assertIsNone(restarted.pending_event())
+            self.assertEqual(relay_pending(restarted, receiver), "skipped")
+            self.assertEqual(calls, [window, window])
+
+    def test_relay_skips_idle_drained_expired_and_durably_caps_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite"
+            now = [1000]
+            state = ActivityState(path, lambda: now[0])
+            transport = unittest.mock.Mock(return_value=False)
+            self.assertEqual(relay_pending(state, transport), "skipped")
+            self.assertFalse(path.exists())
+            window = state.begin()
+            state.finish(window)
+            self.assertEqual(relay_pending(state, transport), "skipped")
+            self.assertEqual(state.begin(), window)
+            state.finish(window, failed=True)
+            self.assertEqual(relay_pending(state, transport), "unconfirmed")
+            restarted = ActivityState(path, lambda: now[0])
+            self.assertEqual(relay_pending(restarted, transport), "unconfirmed")
+            self.assertEqual(relay_pending(restarted, transport), "skipped")
+            self.assertIsNotNone(restarted.pending_event())
+            now[0] += WINDOW_SECONDS
+            self.assertEqual(relay_pending(restarted, transport), "skipped")
+            self.assertEqual(transport.call_count, 2)
+            self.assertEqual(observe_window(restarted, window), {"status": "failure", "count": 1, "processing": 0})
+            next_window = restarted.begin()
+            now[0] += WINDOW_SECONDS
+            self.assertEqual(observe_window(restarted, next_window), {"status": "expired", "processing": 1})
 
     def test_only_verified_fresh_allowed_group_work_updates_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
