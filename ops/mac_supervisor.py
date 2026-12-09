@@ -18,7 +18,11 @@ SECRET_NAMES = ('CHANNEL_ACCESS_TOKEN', 'CHANNEL_SECRET', 'ALLOWED_USER_ID',
 ROOT = Path(__file__).resolve().parent.parent
 # Only fixed "event=name key=value" metadata lines are kept. Anything else
 # (tracebacks, chat text, IDs, tokens) is discarded unread.
-EVENT_LINE = re.compile(r'event=[a-z_]+(?: [a-z_]+=[A-Za-z0-9_.:-]{1,40}){0,8}')
+# Key names are an allowlist matching every event= print in translator_bot.py;
+# a line carrying any other key (for example token=...) is discarded.
+EVENT_KEYS = ('status', 'method', 'category', 'reason', 'source', 'mode',
+              'fallback', 'count', 'index', 'attempt', 'elapsed_s', 'type', 'http')
+EVENT_LINE = re.compile(r'event=[a-z_]+(?: (?:%s)=[A-Za-z0-9_.:/-]{1,40}){0,8}' % '|'.join(EVENT_KEYS))
 EVENT_LOG_BYTES = 256 * 1024
 
 
@@ -27,31 +31,51 @@ def keep_event_line(raw):
     return line if len(line) <= 400 and EVENT_LINE.fullmatch(line) else None
 
 
+def open_log(path):
+    """Open the log for append, never through a symlink, and force 0600."""
+    handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(handle, 0o600)
+    except OSError:
+        os.close(handle)
+        raise
+    return handle
+
+
 def drain_events(stream, path, limit=EVENT_LOG_BYTES):
     """Copy safe metadata lines to a rotating 0600 file; always empty the pipe."""
     handle = None
     try:
         if path is not None:
             try:
-                handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                handle = open_log(path)
             except OSError:
                 handle = None
         for raw in stream:
             line = keep_event_line(raw)
-            if line is None or handle is None:
+            if line is None:
                 continue
             try:
+                if handle is None:
+                    # an earlier rotation failed; try to reopen rather than stay silent
+                    if path is None:
+                        continue
+                    handle = open_log(path)
                 if os.fstat(handle).st_size >= limit:
-                    os.close(handle)
+                    old, handle = handle, None  # never keep a closed fd
+                    os.close(old)
                     os.replace(path, str(path) + '.1')
-                    handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                    handle = open_log(path)
                 stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
                 os.write(handle, f'{stamp} {line}\n'.encode())
             except OSError:
                 continue
     finally:
         if handle is not None:
-            os.close(handle)
+            try:
+                os.close(handle)
+            except OSError:
+                pass
 
 
 def worker_env(vault, model_key, readiness_key):
@@ -166,6 +190,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--vault', type=Path, required=True)
     parser.add_argument('--model-key-file', type=Path, required=True)
-    parser.add_argument('--event-log', type=Path, help='optional rotating metadata-only worker event log')
+    parser.add_argument('--event-log', type=Path, help='rotating metadata-only worker event log (primary operator triage channel); '
+                        'use a path inside a 0700 folder outside the git release, e.g. ~/Library/Logs/shem-translator/events.log')
     options = parser.parse_args()
     run(options.vault, options.model_key_file, options.event_log)

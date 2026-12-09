@@ -68,6 +68,70 @@ class SupervisorTest(unittest.TestCase):
         supervisor.drain_events((consumed.append(i) or b"noise\n" for i in range(50)), Path("/nonexistent-folder/events.log"))
         self.assertEqual(len(consumed), 50)
 
+    def test_event_log_key_allowlist_matches_every_worker_event_print(self):
+        import re
+        source = (supervisor.ROOT / "translator_bot.py").read_text()
+        keys = set()
+        for text in re.findall(r'print\(f?"(event=[^"]*)"', source):
+            keys.update(re.findall(r'(?:^| )([a-z_]+)=', re.sub(r'\{[^}]*\}', 'x', text)))
+        keys.discard("event")
+        keys.update(re.findall(r'fields\.append\(f"([a-z_]+)=', source))
+        self.assertTrue(keys)
+        self.assertLessEqual(keys, set(supervisor.EVENT_KEYS))
+        for line in ("event=webhook status=received type=text", "event=gas_upload status=attempt_failed attempt=1/4",
+                     "event=line_reply status=failed method=reply category=http_403 elapsed_s=12"):
+            self.assertEqual(supervisor.keep_event_line(line), line)
+
+    def test_event_log_drops_unlisted_key_names(self):
+        for line in (b"event=x token=Uabc12345\n", b"event=message status=ok userid=abc\n",
+                     b"event=message status=ok text=short\n"):
+            self.assertIsNone(supervisor.keep_event_line(line))
+
+    def test_event_log_tightens_existing_permissions_and_refuses_symlink(self):
+        safe = [b"event=session status=ready\n"]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "events.log"
+            path.write_text("old\n")
+            path.chmod(0o644)
+            supervisor.drain_events(iter(safe), path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertIn("event=session status=ready", path.read_text())
+            target = Path(folder) / "target.txt"
+            target.write_text("keep")
+            link = Path(folder) / "link.log"
+            link.symlink_to(target)
+            supervisor.drain_events(iter(safe), link)
+            self.assertEqual(target.read_text(), "keep")
+
+    def test_event_log_rotation_failure_never_reuses_or_double_closes_fd(self):
+        safe = [b"event=session status=ready\n"] * 3
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "events.log"
+            Path(str(path) + ".1").mkdir()  # os.replace onto a directory fails
+            path.write_text("x" * 200)
+            owned = set()
+            bad = []
+            real_open, real_close = os.open, os.close
+
+            def spy_open(*args, **kwargs):
+                fd = real_open(*args, **kwargs)
+                owned.add(fd)
+                return fd
+
+            def spy_close(fd):
+                if fd not in owned:
+                    bad.append(fd)  # closing an fd this code no longer owns
+                owned.discard(fd)
+                return real_close(fd)
+
+            with patch.object(supervisor.os, "open", side_effect=spy_open), \
+                 patch.object(supervisor.os, "close", side_effect=spy_close):
+                supervisor.drain_events(iter(safe), path, limit=100)  # must not raise
+            self.assertEqual(bad, [])
+            self.assertEqual(owned, set())  # nothing leaked
+            probe = os.open(os.devnull, os.O_RDONLY)  # fds are still sane
+            os.close(probe)
+
     def test_start_pipes_worker_output_only_when_event_log_is_configured(self):
         with patch.object(supervisor.subprocess, "Popen") as popen, patch.object(supervisor.threading, "Thread") as thread:
             supervisor.start(["worker"])
