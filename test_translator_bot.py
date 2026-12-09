@@ -4,10 +4,14 @@ import hmac
 import json
 import os
 import socket
+import threading
+import time
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import requests
 
 os.environ["DISABLE_BACKGROUND_WORKERS"] = "1"
 os.environ["GEMINI_API_KEY"] = "test-key"
@@ -1530,6 +1534,153 @@ class TranslatorBotTest(unittest.TestCase):
         self.assertEqual(cfg_json["PROMPT_VERSION"], "2026.12.02.v1")
         self.assertEqual(cfg_json["GEMINI_MODEL"], "gemini-2.5-flash")
         self.assertEqual(cfg_json["GEMINI_API_PROVIDER"], "ai_studio")
+
+
+class DiagnosticsTest(unittest.TestCase):
+    KEY = "diagnostic-readiness-key"
+    RAW_GROUP = "C" + "a" * 32
+    RAW_USER = "U" + "b" * 32
+
+    def setUp(self):
+        translator_bot.diagnostics = translator_bot.Diagnostics()
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = "C" + "1" * 32
+        translator_bot.HY_MT3_VERIFY_TRANSLATIONS = False
+        translator_bot.HY_MT3_DELAYED_REPLY = False
+        self.addCleanup(setattr, translator_bot, "TRANSLATION_PROVIDER", "gemini")
+        self.addCleanup(setattr, translator_bot, "ALLOWED_USER_ID", "")
+
+    def _snapshot(self):
+        return translator_bot.diagnostics.snapshot()
+
+    def test_allowlist_rejection_records_source_type_only(self):
+        for target, expected in ((self.RAW_GROUP, "group"), ("R" + "c" * 32, "room"), (self.RAW_USER, "user")):
+            with patch("builtins.print") as printed:
+                translator_bot.process_text_message("rtok", self.RAW_USER, "private text", target)
+            self.assertIn(f"text:{expected}", self._snapshot()["allowlist_rejected"])
+            self.assertIn(f"source={expected}", printed.call_args_list[0].args[0])
+        text = json.dumps(self._snapshot())
+        for secret in (self.RAW_GROUP, self.RAW_USER, "private text", "rtok"):
+            self.assertNotIn(secret, text)
+        translator_bot.enqueue_image_message("rtok", self.RAW_USER, "m1", self.RAW_GROUP)
+        self.assertEqual(self._snapshot()["allowlist_rejected"]["image:group"], 1)
+        with patch.object(translator_bot, "is_user_allowed", return_value=False):
+            translator_bot.process_file_message("rtok", self.RAW_USER, "m1", "private.pdf", self.RAW_GROUP)
+        self.assertEqual(self._snapshot()["allowlist_rejected"]["file:group"], 1)
+
+    def test_provider_failures_use_fixed_categories_without_error_text(self):
+        allowed = "C" + "1" * 32
+        cases = [
+            (translator_bot.HyMT3VerificationError("secret-key mismatch"), "verify_rejected"),
+            (translator_bot.HyMT3TextLimitError("secret-key too long"), "text_limit"),
+            (RuntimeError("Local Hy-MT3 translation deadline expired"), "timeout"),
+            (requests.exceptions.ReadTimeout("secret-key https://secret.invalid"), "timeout"),
+            (RuntimeError("Local Hy-MT3 request failed"), "request_failed"),
+            (RuntimeError("Local Hy-MT3 credentials are unavailable"), "config"),
+            (RuntimeError("secret-key unexpected"), "other"),
+        ]
+        for error, _label in cases:
+            with patch.object(translator_bot, "call_translation_generate", side_effect=error), \
+                 patch.object(translator_bot, "reply_to_line", return_value=True), \
+                 patch("builtins.print") as printed:
+                translator_bot.process_text_message("rtok", self.RAW_USER, "private text", allowed)
+            self.assertIn(f"event=message status=provider_error category={_label}", [c.args[0] for c in printed.call_args_list])
+        failures = self._snapshot()["provider_failure"]
+        self.assertEqual(failures, {"verify_rejected": 1, "text_limit": 1, "timeout": 2, "request_failed": 1, "config": 1, "other": 1})
+        self.assertNotIn("secret", json.dumps(self._snapshot()))
+
+    def test_line_reply_rejection_separates_http_status_classes(self):
+        class StatusError(Exception):
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        statuses = [400, 401, 403, 429, 500, 503, 404, None]
+        with patch.object(translator_bot.line_bot_api, "reply_message", side_effect=[StatusError(code) for code in statuses]), \
+             patch.object(translator_bot.line_bot_api, "push_message", side_effect=[StatusError(429)] * len(statuses)):
+            for _ in statuses:
+                self.assertFalse(translator_bot.reply_to_line("rtok-secret", "private reply", target_id=self.RAW_GROUP))
+        rejected = self._snapshot()["line_reply_rejection"]
+        self.assertEqual({key: rejected[key] for key in rejected if key.startswith("reply:")},
+                         {"reply:400": 1, "reply:401": 1, "reply:403": 1, "reply:429": 1, "reply:5xx": 2,
+                          "reply:other_4xx": 1, "reply:transport": 1})
+        self.assertEqual(rejected["push:429"], len(statuses))
+        with patch.object(translator_bot.line_bot_api, "reply_message", side_effect=StatusError(403)):
+            self.assertFalse(translator_bot._reply_verified_once("rtok-secret", "private reply"))
+        self.assertEqual(self._snapshot()["line_reply_rejection"]["verified_reply:403"], 1)
+        text = json.dumps(self._snapshot())
+        for secret in ("rtok-secret", "private reply", self.RAW_GROUP):
+            self.assertNotIn(secret, text)
+
+    def test_delayed_push_rejection_is_counted_by_status(self):
+        class StatusError(Exception):
+            status_code = 403
+
+        reply = translator_bot.DelayedGroupReply("rtok", "C" + "1" * 32, "event", None, time.monotonic() - 45)
+        with patch.object(translator_bot.line_bot_api, "reply_message", side_effect=StatusError()), \
+             patch.object(translator_bot, "LineBotApi") as client:
+            client.return_value.push_message.side_effect = StatusError()
+            self.assertFalse(reply.finish("private reply"))
+        counts = self._snapshot()["line_reply_rejection"]
+        self.assertEqual(counts["notice:403"], 1)
+        self.assertEqual(counts["push:403"], 1)
+
+    def test_inflight_and_stuck_worker_are_visible_and_cleared(self):
+        release = threading.Event()
+        entered = threading.Event()
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return "ok"
+
+        with patch.object(translator_bot, "call_translation_generate", side_effect=slow), \
+             patch.object(translator_bot, "reply_to_line", return_value=True), \
+             patch.object(translator_bot, "enqueue_chat_log"):
+            worker = threading.Thread(target=translator_bot.process_text_message,
+                                      args=("rtok", self.RAW_USER, "private text", "C" + "1" * 32))
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            started = self._snapshot()["inflight"]
+            self.assertEqual(started["count"], 1)
+            self.assertIsNotNone(started["last_started_epoch"])
+            self.assertEqual(started["stuck_over_threshold"], 0)
+            with translator_bot.diagnostics.lock:
+                for key in translator_bot.diagnostics.inflight:
+                    translator_bot.diagnostics.inflight[key] -= translator_bot.STUCK_JOB_SECONDS + 5
+            stuck = self._snapshot()["inflight"]
+            self.assertEqual(stuck["stuck_over_threshold"], 1)
+            self.assertGreaterEqual(stuck["oldest_age_s"], translator_bot.STUCK_JOB_SECONDS)
+            release.set()
+            worker.join(5)
+        finished = self._snapshot()["inflight"]
+        self.assertEqual((finished["count"], finished["oldest_age_s"]), (0, 0))
+        self.assertIsNotNone(finished["last_finished_epoch"])
+
+    def test_inflight_is_cleared_after_an_exception(self):
+        with patch.object(translator_bot, "is_user_allowed", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                translator_bot.process_text_message("rtok", self.RAW_USER, "private text", "C" + "1" * 32)
+        self.assertEqual(self._snapshot()["inflight"]["count"], 0)
+
+    def test_diagnostics_route_requires_local_readiness_key(self):
+        client = translator_bot.app.test_client()
+        translator_bot.diagnostics.count("events", "text")
+        with patch.dict(os.environ, {"LINE_LOCAL_READINESS_KEY": self.KEY}):
+            self.assertEqual(client.get("/diagnostics").status_code, 404)
+            self.assertEqual(client.get("/diagnostics", headers={"X-Local-Readiness": "wrong"}).status_code, 404)
+            response = client.get("/diagnostics", headers={"X-Local-Readiness": self.KEY})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()["events_received"], {"text": 1})
+            self.assertNotIn(self.KEY, response.get_data(as_text=True))
+            translator_bot.TRANSLATION_PROVIDER = "gemini"
+            self.assertEqual(client.get("/diagnostics", headers={"X-Local-Readiness": self.KEY}).status_code, 404)
+        with patch.dict(os.environ, {"LINE_LOCAL_READINESS_KEY": ""}):
+            self.assertEqual(client.get("/diagnostics", headers={"X-Local-Readiness": ""}).status_code, 404)
+
+    def test_bad_signature_is_counted(self):
+        response = translator_bot.app.test_client().post("/callback", data="{}", headers={"X-Line-Signature": "bad"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self._snapshot()["events_received"], {"signature_rejected": 1})
 
 
 if __name__ == "__main__":

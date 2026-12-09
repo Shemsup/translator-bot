@@ -42,6 +42,50 @@ class SupervisorTest(unittest.TestCase):
                     )
                     self.assertEqual(worker.stdout.splitlines()[-1], "1 1" if parent_value == "1" else "0 0")
 
+    def test_event_log_keeps_only_metadata_lines_and_rotates(self):
+        safe = [b"event=line_reply status=failed method=reply category=403\n",
+                b"event=message status=blocked reason=unauthorized source=group\n"]
+        unsafe = [b"Traceback (most recent call last):\n", b"\xe2\x9c\x85 private chat text\n",
+                  b"event=message status=ok text=hello world\n",
+                  b"event=line_reply status=failed token=" + b"U" * 60 + b"\n",
+                  b"event=x status=ok C" + b"1" * 32 + b"\n",
+                  b"GET /callback HTTP/1.1 secret\n"]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "events.log"
+            supervisor.drain_events(iter(unsafe[:3] + safe + unsafe[3:]), path)
+            lines = path.read_text().splitlines()
+            self.assertEqual([line.split(" ", 1)[1] for line in lines], [line.decode().strip() for line in safe])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            text = path.read_text()
+            for secret in ("Traceback", "private", "hello", "U" * 60, "1" * 32, "secret"):
+                self.assertNotIn(secret, text)
+            supervisor.drain_events(iter(safe * 4), path, limit=100)
+            self.assertTrue(Path(str(path) + ".1").exists())
+            self.assertLess(path.stat().st_size, 400)
+
+    def test_event_log_drains_everything_even_when_file_cannot_open(self):
+        consumed = []
+        supervisor.drain_events((consumed.append(i) or b"noise\n" for i in range(50)), Path("/nonexistent-folder/events.log"))
+        self.assertEqual(len(consumed), 50)
+
+    def test_start_pipes_worker_output_only_when_event_log_is_configured(self):
+        with patch.object(supervisor.subprocess, "Popen") as popen, patch.object(supervisor.threading, "Thread") as thread:
+            supervisor.start(["worker"])
+            self.assertIs(popen.call_args.kwargs["stdout"], supervisor.subprocess.DEVNULL)
+            thread.assert_not_called()
+            supervisor.start(["worker"], event_log=Path("/tmp/events.log"))
+            self.assertIs(popen.call_args.kwargs["stdout"], supervisor.subprocess.PIPE)
+            self.assertIs(popen.call_args.kwargs["stderr"], supervisor.subprocess.STDOUT)
+            self.assertIs(thread.call_args.kwargs["target"], supervisor.drain_events)
+            thread.return_value.start.assert_called_once()
+
+    def test_worker_environment_is_unbuffered_for_event_capture(self):
+        with TemporaryDirectory() as folder:
+            vault = Path(folder)
+            for name in supervisor.SECRET_NAMES:
+                (vault / name).write_text("C" + "1" * 32 if name == "ALLOWED_USER_ID" else "synthetic")
+            self.assertEqual(supervisor.worker_env(vault, vault / "k", "r")["PYTHONUNBUFFERED"], "1")
+
     def test_waits_after_spawn_failure_and_closes_tunnel_when_model_stops_responding(self):
         handlers = {}
         events = []

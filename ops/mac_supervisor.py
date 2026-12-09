@@ -9,12 +9,49 @@ import secrets
 import sys
 import signal
 import subprocess
+import threading
 import time
 
 
 SECRET_NAMES = ('CHANNEL_ACCESS_TOKEN', 'CHANNEL_SECRET', 'ALLOWED_USER_ID',
                 'GAS_WEBAPP_URL', 'DRIVE_FOLDER_ID')
 ROOT = Path(__file__).resolve().parent.parent
+# Only fixed "event=name key=value" metadata lines are kept. Anything else
+# (tracebacks, chat text, IDs, tokens) is discarded unread.
+EVENT_LINE = re.compile(r'event=[a-z_]+(?: [a-z_]+=[A-Za-z0-9_.:-]{1,40}){0,8}')
+EVENT_LOG_BYTES = 256 * 1024
+
+
+def keep_event_line(raw):
+    line = raw.decode('utf-8', 'ignore').strip() if isinstance(raw, bytes) else str(raw).strip()
+    return line if len(line) <= 400 and EVENT_LINE.fullmatch(line) else None
+
+
+def drain_events(stream, path, limit=EVENT_LOG_BYTES):
+    """Copy safe metadata lines to a rotating 0600 file; always empty the pipe."""
+    handle = None
+    try:
+        if path is not None:
+            try:
+                handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            except OSError:
+                handle = None
+        for raw in stream:
+            line = keep_event_line(raw)
+            if line is None or handle is None:
+                continue
+            try:
+                if os.fstat(handle).st_size >= limit:
+                    os.close(handle)
+                    os.replace(path, str(path) + '.1')
+                    handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                os.write(handle, f'{stamp} {line}\n'.encode())
+            except OSError:
+                continue
+    finally:
+        if handle is not None:
+            os.close(handle)
 
 
 def worker_env(vault, model_key, readiness_key):
@@ -26,6 +63,7 @@ def worker_env(vault, model_key, readiness_key):
         'HOME': str(Path.home()),
         **values,
         'PYTHONDONTWRITEBYTECODE': '1',
+        'PYTHONUNBUFFERED': '1',
         'TRANSLATION_PROVIDER': 'hy_mt3_local',
         'LINE_LOCAL_READINESS_KEY': readiness_key,
         'HY_MT3_VERIFY_TRANSLATIONS': '1' if os.environ.get('HY_MT3_VERIFY_TRANSLATIONS') == '1' else '0',
@@ -53,9 +91,14 @@ def on_ac_power():
     return "'AC Power'" in status.splitlines()[0]
 
 
-def start(command, env=None):
-    return subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def start(command, env=None, event_log=None):
+    if event_log is None:
+        return subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    threading.Thread(target=drain_events, args=(process.stdout, event_log), daemon=True).start()
+    return process
 
 
 def close(process):
@@ -68,7 +111,7 @@ def close(process):
             process.wait()
 
 
-def run(vault, model_key):
+def run(vault, model_key, event_log=None):
     running = True
 
     def stop(_signum, _frame):
@@ -85,7 +128,8 @@ def run(vault, model_key):
                 readiness_key = secrets.token_hex(32)
                 worker = start(['/opt/homebrew/bin/gunicorn', '--workers', '1', '--threads', '4',
                                 '--bind', '127.0.0.1:5051', 'translator_bot:app'],
-                               worker_env(vault, model_key, readiness_key))
+                               worker_env(vault, model_key, readiness_key),
+                               **({'event_log': event_log} if event_log else {}))
                 for _ in range(40):
                     if not running or worker.poll() is not None or health(5051, readiness_key):
                         break
@@ -122,5 +166,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--vault', type=Path, required=True)
     parser.add_argument('--model-key-file', type=Path, required=True)
+    parser.add_argument('--event-log', type=Path, help='optional rotating metadata-only worker event log')
     options = parser.parse_args()
-    run(options.vault, options.model_key_file)
+    run(options.vault, options.model_key_file, options.event_log)

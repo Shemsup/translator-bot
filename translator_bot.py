@@ -43,6 +43,106 @@ log_buffer = LiveLogBuffer(sys.stdout)
 sys.stdout = log_buffer
 sys.stderr = log_buffer
 
+
+# Metadata-only runtime counters. Labels come from fixed vocabularies below;
+# chat text, LINE IDs, tokens and exception text are never stored.
+STUCK_JOB_SECONDS = 120
+
+
+class Diagnostics:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started = time.time()
+        self.events = {}
+        self.allowlist_rejected = {}
+        self.provider_failure = {}
+        self.line_reply_rejection = {}
+        self.inflight = {}
+        self.sequence = 0
+        self.last_started = None
+        self.last_finished = None
+
+    def count(self, table, label):
+        with self.lock:
+            getattr(self, table)[label] = getattr(self, table).get(label, 0) + 1
+
+    def begin(self):
+        with self.lock:
+            self.sequence += 1
+            self.inflight[self.sequence] = time.monotonic()
+            self.last_started = int(time.time())
+            return self.sequence
+
+    def end(self, token):
+        with self.lock:
+            self.inflight.pop(token, None)
+            self.last_finished = int(time.time())
+
+    def snapshot(self):
+        with self.lock:
+            now = time.monotonic()
+            ages = [now - started for started in self.inflight.values()]
+            return {
+                "uptime_s": int(time.time() - self.started),
+                "events_received": dict(self.events),
+                "allowlist_rejected": dict(self.allowlist_rejected),
+                "provider_failure": dict(self.provider_failure),
+                "line_reply_rejection": dict(self.line_reply_rejection),
+                "inflight": {
+                    "count": len(ages),
+                    "oldest_age_s": int(max(ages)) if ages else 0,
+                    "stuck_over_threshold": sum(1 for age in ages if age >= STUCK_JOB_SECONDS),
+                    "stuck_threshold_s": STUCK_JOB_SECONDS,
+                    "last_started_epoch": self.last_started,
+                    "last_finished_epoch": self.last_finished,
+                },
+            }
+
+
+diagnostics = Diagnostics()
+
+
+def source_type_label(identifier):
+    return {"C": "group", "R": "room", "U": "user"}.get(str(identifier or "")[:1], "unknown")
+
+
+def provider_failure_label(error):
+    detail = str(error).lower()
+    if type(error).__name__ == "HyMT3VerificationError":
+        return "verify_rejected"
+    if type(error).__name__ == "HyMT3TextLimitError":
+        return "text_limit"
+    if isinstance(error, (TimeoutError, requests.exceptions.Timeout)) or "deadline expired" in detail or "timed out" in detail:
+        return "timeout"
+    if "request failed" in detail or "context check failed" in detail or isinstance(error, requests.exceptions.RequestException):
+        return "request_failed"
+    if "unavailable" in detail or "must use" in detail or "is not set" in detail or "must be" in detail:
+        return "config"
+    return "other"
+
+
+def line_status_label(error):
+    code = getattr(error, "status_code", None)
+    if type(code) is int:
+        if code in (400, 401, 403, 429):
+            return str(code)
+        if 500 <= code <= 599:
+            return "5xx"
+        if 400 <= code <= 499:
+            return "other_4xx"
+        return "other"
+    return "transport"
+
+
+def record_line_rejection(method, error):
+    label = line_status_label(error)
+    diagnostics.count("line_reply_rejection", f"{method}:{label}")
+    return label
+
+
+def record_allowlist_rejection(kind, user_id, target_id):
+    diagnostics.count("allowlist_rejected", f"{kind}:{source_type_label(target_id or user_id)}")
+
 # ============================================================
 # ⚙️ ตั้งค่า Keys (ดึงจาก Environment Variables บน Render)
 # ============================================================
@@ -1030,8 +1130,8 @@ def _reply_verified_once(reply_token, text):
         if len(text.encode("utf-16-le")) // 2 <= 5000:
             line_bot_api.reply_message(reply_token, TextSendMessage(text=text), timeout=(2, 3))
             return True
-    except Exception:
-        print("event=line_reply status=failed method=verified_reply")
+    except Exception as error:
+        print(f"event=line_reply status=failed method=verified_reply category={record_line_rejection('verified_reply', error)}")
     return False
 
 
@@ -1168,7 +1268,7 @@ def reply_to_line(reply_token: str, text: str, target_id: str = None, user_id: s
         print("✅ ตอบกลับผ่าน LINE reply_token สำเร็จ")
         return True
     except Exception as e:
-        print("event=line_reply status=failed method=reply")
+        print(f"event=line_reply status=failed method=reply category={record_line_rejection('reply', e)}")
         if target:
             try:
                 print("event=line_reply status=attempt method=push")
@@ -1176,7 +1276,7 @@ def reply_to_line(reply_token: str, text: str, target_id: str = None, user_id: s
                 print("✅ ส่งผ่าน push_message สำเร็จ!")
                 return True
             except Exception as push_err:
-                print("event=line_reply status=failed method=push")
+                print(f"event=line_reply status=failed method=push category={record_line_rejection('push', push_err)}")
     return False
 
 # ============================================================
@@ -1267,8 +1367,9 @@ class DelayedGroupReply:
                 self.reply_token, TextSendMessage(text="ขอเวลาแปลเพิ่มสักครู่นะครับ"),
                 notification_disabled=True, timeout=(2, 3),
             )
-        except Exception:
-            _report_delayed_delivery("notice_failed", time.monotonic() - self.started, method="reply")
+        except Exception as error:
+            _report_delayed_delivery("notice_failed", time.monotonic() - self.started, method="reply",
+                                     category=record_line_rejection("notice", error))
 
     def finish(self, text, *, failure_message=None):
         with self.lock:
@@ -1318,6 +1419,7 @@ class DelayedGroupReply:
             category = f"{code // 100}xx" if type(code) is int and 400 <= code <= 599 else "transport_or_sdk"
             if code == 429:
                 category = "rate_limited"
+            record_line_rejection("push" if use_push else "reply", error)
             _report_delayed_delivery("delayed_delivery_failed", time.monotonic() - self.started,
                                      method="push" if use_push else "reply", category=category)
             return False
@@ -1325,9 +1427,18 @@ class DelayedGroupReply:
 
 
 def process_text_message(reply_token: str, user_id: str, text: str, target_id: str = None, delayed_reply=None):
+    token = diagnostics.begin()
+    try:
+        return _process_text_message(reply_token, user_id, text, target_id, delayed_reply)
+    finally:
+        diagnostics.end(token)
+
+
+def _process_text_message(reply_token: str, user_id: str, text: str, target_id: str = None, delayed_reply=None):
     target = target_id or user_id
     if not is_user_allowed(user_id, target_id):
-        print("event=message status=blocked reason=unauthorized")
+        print(f"event=message status=blocked reason=unauthorized source={source_type_label(target_id or user_id)}")
+        record_allowlist_rejection("text", user_id, target_id)
         return
 
     text_strip = text.strip()
@@ -1466,7 +1577,9 @@ def process_text_message(reply_token: str, user_id: str, text: str, target_id: s
             
         enqueue_chat_log(user_id, target, query_text, translated_text, mode="explain" if is_explain_mode else "translate")
     except Exception as e:
-        print("event=message status=provider_error")
+        category = provider_failure_label(e)
+        diagnostics.count("provider_failure", category)
+        print(f"event=message status=provider_error category={category}")
         advice = None
         if verify_translation and isinstance(e, HyMT3VerificationError):
             advice = HY_MT3_VERIFICATION_FAILURE
@@ -1609,7 +1722,8 @@ active_image_batches = {}
 def enqueue_image_message(reply_token: str, user_id: str, message_id: str, target_id: str):
     target = target_id or user_id
     if not is_user_allowed(user_id, target_id):
-        print("event=image status=blocked reason=unauthorized")
+        print(f"event=image status=blocked reason=unauthorized source={source_type_label(target_id or user_id)}")
+        record_allowlist_rejection("image", user_id, target_id)
         return
 
     with image_batch_lock:
@@ -1698,7 +1812,8 @@ def process_file_message(reply_token: str, user_id: str, message_id: str, origin
     print("event=file status=processing")
 
     if not is_user_allowed(user_id, target_id):
-        print("event=file status=blocked reason=unauthorized")
+        print(f"event=file status=blocked reason=unauthorized source={source_type_label(target_id or user_id)}")
+        record_allowlist_rejection("file", user_id, target_id)
         return
 
     if not DRIVE_FOLDER_ID:
@@ -1731,6 +1846,7 @@ def callback():
     try:
         handler.handle(body, signature)
     except InvalidSignatureError:
+        diagnostics.count("events", "signature_rejected")
         abort(400)
     
     return "OK"
@@ -1743,6 +1859,16 @@ def health():
     ):
         return "ready", 200
     return f"OK ({TRANSLATE_PROMPT_VERSION})", 200
+
+@app.route("/diagnostics", methods=["GET"])
+def runtime_diagnostics():
+    readiness_key = os.environ.get("LINE_LOCAL_READINESS_KEY", "")
+    if not (TRANSLATION_PROVIDER == "hy_mt3_local" and readiness_key and hmac.compare_digest(
+        request.headers.get("X-Local-Readiness", "").encode(), readiness_key.encode()
+    )):
+        abort(404)
+    return diagnostics.snapshot(), 200
+
 
 def require_admin_token():
     supplied = request.headers.get("X-Admin-Token", "")
@@ -1803,6 +1929,7 @@ def handle_text_message(event):
     text = clean_mentions(event.message)
     
     print("event=webhook status=received type=text")
+    diagnostics.count("events", "text")
     
     if not text:
         print("ℹ️ ข้อความว่างเปล่าหลังเคลียร์ @mention จึงข้ามการแปล")
@@ -1858,6 +1985,7 @@ def handle_image_message(event):
     reply_token = event.reply_token
     
     print("event=webhook status=received type=image")
+    diagnostics.count("events", "image")
     enqueue_image_message(reply_token, user_id, message_id, target_id)
 
 @handler.add(MessageEvent, message=FileMessage)
@@ -1869,6 +1997,7 @@ def handle_file_message(event):
     reply_token = event.reply_token
 
     print("event=webhook status=received type=file")
+    diagnostics.count("events", "file")
     thread = threading.Thread(target=process_file_message, args=(reply_token, user_id, message_id, original_filename, target_id))
     thread.start()
 
