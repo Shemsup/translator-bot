@@ -5,6 +5,7 @@ import re
 import requests
 import csv
 import io
+import hashlib
 import json
 import hmac
 import re
@@ -134,6 +135,29 @@ def line_status_label(error):
     return "transport"
 
 
+def _verification_failure_key(chat_key, text):
+    return hashlib.sha256(f"{chat_key}\0{text}".encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def verification_failure_advice(chat_key, text):
+    """Record a failed check and return the reply for a first or repeated failure."""
+    key = _verification_failure_key(chat_key, text)
+    now = time.monotonic()
+    with verification_failures_lock:
+        previous = verification_failures.pop(key, None)
+        verification_failures[key] = now  # newest last, so the oldest is evicted first
+        while len(verification_failures) > REPEAT_FAILURE_LIMIT:
+            del verification_failures[next(iter(verification_failures))]
+    if previous is not None and now - previous < REPEAT_FAILURE_WINDOW:
+        return HY_MT3_REPEAT_FAILURE
+    return HY_MT3_VERIFICATION_FAILURE
+
+
+def clear_verification_failure(chat_key, text):
+    with verification_failures_lock:
+        verification_failures.pop(_verification_failure_key(chat_key, text), None)
+
+
 def record_line_rejection(method, error):
     label = line_status_label(error)
     diagnostics.count("line_reply_rejection", f"{method}:{label}")
@@ -167,6 +191,13 @@ HY_MT3_DELAYED_REPLY = os.environ.get("HY_MT3_DELAYED_REPLY") == "1"
 HY_MT3_VERIFY_TRANSLATIONS = os.environ.get("HY_MT3_VERIFY_TRANSLATIONS") == "1"
 HY_MT3_REVIEW_SECONDS = 12
 HY_MT3_VERIFICATION_FAILURE = "ตรวจคำแปลไม่ผ่านครับ กรุณาลองส่งใหม่หรือแบ่งข้อความให้สั้นลง"
+HY_MT3_REPEAT_FAILURE = (
+    "แปลไม่ผ่าน 2 รอบแล้วครับ อาจมีศัพท์เฉพาะที่บอทไม่รู้จัก รบกวนลองพิมพ์อธิบายคำนั้นสั้นๆ เพิ่ม หรือแจ้งแอดมินช่วยตรวจ"
+)
+REPEAT_FAILURE_WINDOW = 24 * 60 * 60
+REPEAT_FAILURE_LIMIT = 512
+verification_failures = {}  # sha256(chat, text) -> time of last failure; never raw text
+verification_failures_lock = threading.Lock()
 DELAYED_NOTICE_SECONDS = 40
 DELAYED_REPLY_CUTOFF = 55
 DELAYED_JOB_SECONDS = 90
@@ -997,6 +1028,58 @@ def _hy_mt3_confident_numbers(text, language):
     return numbers, incomplete
 
 
+# Thai evening hours: 1 ทุ่ม = 19:00 ... 5 ทุ่ม = 23:00.
+_THUM_HOURS = {"หนึ่ง": 1, "สอง": 2, "สาม": 3, "สี่": 4, "ห้า": 5}
+_THUM_NUMBER = r"(?:[1-5๑-๕]|หนึ่ง|สอง|สาม|สี่|ห้า)"
+_THUM_PATTERN = re.compile(
+    rf"(?<![\d.:])(?:({_THUM_NUMBER})[ \t]*(?:-|–|~|ถึง)[ \t]*)?({_THUM_NUMBER})[ \t]*ทุ่ม(?!เท)"
+    r"([ \t]*(?:ครึ่ง|30[ \t]*นาที|สามสิบนาที))?"
+)
+_ZH_EVENING = r"(?:晚上|傍晚|夜里|夜间|夜晚|晚间|今晚|明晚|昨晚|下午|晚)"
+_ZH_HOUR = r"(?:19|2[0-3]|1[01]|[7-9]|十一|十|七|八|九)"
+_ZH_CLOCK = re.compile(
+    rf"({_ZH_EVENING})?[ \t]*(?<![\d.:])({_ZH_HOUR})[ \t]*"
+    r"(?:[:：]([0-5]\d)|[点點时時](?!间|間)(?:钟|整|(半)|(30|三十|00)分?)?)"
+)
+
+
+def _hy_mt3_thai_evening_hours(text):
+    def hour(value):
+        return 18 + (_THUM_HOURS[value] if value in _THUM_HOURS else int(value))
+
+    def replace(match):
+        first = f" {hour(match[1])}" if match[1] else ""
+        return f"{first} {hour(match[2])}{'.5' if match[3] else ''} "
+
+    return _THUM_PATTERN.sub(replace, text)
+
+
+def _hy_mt3_chinese_evening_hours(text):
+    # "晚上7到8点" -> "晚上7点到8点" so both ends of a range are read.
+    text = re.sub(
+        rf"({_ZH_EVENING}[ \t]*{_ZH_HOUR})([ \t]*(?:到|至|-|–|~)[ \t]*{_ZH_HOUR}[点點时時])",
+        r"\1点\2", text,
+    )
+    chinese = {"七": 7, "八": 8, "九": 9, "十": 10, "十一": 11}
+    previous_end = None
+
+    def replace(match):
+        nonlocal previous_end
+        value = chinese[match[2]] if match[2] in chinese else int(match[2])
+        in_range = previous_end is not None and re.fullmatch(
+            r"[ \t]*(?:到|至|-|–|~)[ \t]*", match.string[previous_end:match.start()]
+        )
+        if value < 12:
+            if not match[1] and not in_range:
+                return match[0]
+            value += 12
+        previous_end = match.end()
+        minutes = match[3] or ("30" if match[4] or match[5] in ("30", "三十") else "00")
+        return f" {value}{'' if minutes == '00' else '.5' if minutes == '30' else ' ' + minutes} "
+
+    return _ZH_CLOCK.sub(replace, text)
+
+
 def _hy_mt3_translation_checks(source, translation):
     try:
         source_language = _hy_mt3_detect_target(source)[1]
@@ -1005,8 +1088,14 @@ def _hy_mt3_translation_checks(source, translation):
             return False
     except RuntimeError:
         return False
-    source_numbers, source_incomplete = _hy_mt3_confident_numbers(source, source_language)
-    translated_numbers, translation_incomplete = _hy_mt3_confident_numbers(translation, translation_language)
+    numbered_source, numbered_translation = source, translation
+    # Only messages using ทุ่ม need clock conversion; all other numbers stay literal.
+    if _THUM_PATTERN.search(source if source_language == "thai" else translation):
+        convert = {"thai": _hy_mt3_thai_evening_hours, "chinese": _hy_mt3_chinese_evening_hours}
+        numbered_source = convert[source_language](source)
+        numbered_translation = convert[translation_language](translation)
+    source_numbers, source_incomplete = _hy_mt3_confident_numbers(numbered_source, source_language)
+    translated_numbers, translation_incomplete = _hy_mt3_confident_numbers(numbered_translation, translation_language)
     if (not source_incomplete and not translation_incomplete
             and sum(source_numbers.values()) == sum(translated_numbers.values())
             and source_numbers != translated_numbers):
@@ -1549,6 +1638,7 @@ def _process_text_message(reply_token: str, user_id: str, text: str, target_id: 
             delivered = (delayed_reply.finish(translated_text) if delayed_reply
                          else _reply_verified_once(reply_token, translated_text))
             if delivered:
+                clear_verification_failure(session_key, query_text)
                 try:
                     append_session_turn(target_store, session_key, query_text, translated_text)
                     enqueue_chat_log(user_id, target, query_text, translated_text, mode="translate")
@@ -1582,7 +1672,7 @@ def _process_text_message(reply_token: str, user_id: str, text: str, target_id: 
         print(f"event=message status=provider_error category={category}")
         advice = None
         if verify_translation and isinstance(e, HyMT3VerificationError):
-            advice = HY_MT3_VERIFICATION_FAILURE
+            advice = verification_failure_advice(session_key, query_text)
         elif isinstance(e, HyMT3TextLimitError):
             advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
         if delayed_reply:

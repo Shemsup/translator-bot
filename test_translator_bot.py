@@ -1421,6 +1421,7 @@ class TranslatorBotTest(unittest.TestCase):
                  translator_bot.HY_MT3_VERIFICATION_FAILURE, 0),
         ):
             with self.subTest(delayed=delayed, delivery_fails=delivery_fails, expected_text=expected_text):
+                translator_bot.verification_failures.clear()
                 line = Mock()
                 push = Mock()
                 if delivery_fails:
@@ -1457,6 +1458,76 @@ class TranslatorBotTest(unittest.TestCase):
                 self.assertEqual(translate.call_count, len(verdicts) - int(delayed))
                 self.assertEqual(log.call_count, log_count)
                 self.assertEqual(history.call_count, log_count)
+
+    def test_thum_glossary_gives_the_thai_evening_hour(self):
+        prompt = "<glossary>\n" + translator_bot.load_local_glossary() + "\n</glossary>"
+        for number, hour in enumerate((19, 20, 21, 22), start=1):
+            for term in (f"{number} ทุ่ม", f"{number}ทุ่ม"):
+                with self.subTest(term=term):
+                    notes = translator_bot._hy_mt3_relevant_glossary(prompt, term + "ลงปูนขาว", "thai")
+                    expected = f"晚上{number + 6}点" if " " in term else f"{hour}点"
+                    self.assertIn(f"{term} -> {expected}", notes)
+        back = translator_bot._hy_mt3_relevant_glossary(prompt, "晚上7点撒石灰", "chinese")
+        self.assertEqual([note for note in back if "ทุ่ม" in note], ["晚上7点 -> 1 ทุ่ม"])
+
+    def test_thum_hours_pass_number_check_only_with_the_right_time(self):
+        source = "1 ทุ่มลงปูนขาว 10 แคล 2 ครับ"
+        for translation in ("晚上7点撒石灰10，钙2。", "19点撒石灰10，钙2。", "19:00撒石灰10，钙2。", "今晚七点撒石灰10，钙2。"):
+            with self.subTest(translation=translation):
+                self.assertTrue(translator_bot._hy_mt3_translation_checks(source, translation))
+        for translation in ("1点撒石灰10，钙2。", "7点撒石灰10，钙2。", "晚上8点撒石灰10，钙2。", "晚上7点撒石灰10，钙3。"):
+            with self.subTest(translation=translation):
+                self.assertFalse(translator_bot._hy_mt3_translation_checks(source, translation))
+        for pair in (
+                ("2 ทุ่มครึ่งให้อาหาร", "晚上8点半喂料"),
+                ("สี่ทุ่มเปิดเครื่อง 3 ตัว", "晚上10点开3台机器"),
+                ("1 ทุ่มถึง 2 ทุ่ม", "晚上7点到8点"),
+                ("1-2 ทุ่ม", "晚上7到8点"),
+                ("晚上7点撒石灰10", "1 ทุ่มลงปูน 10"),
+                ("晚上7点撒石灰10", "7 โมงเย็นลงปูน 10"),
+                ("เขาทุ่มเท 2 วัน", "他投入了2天"),
+        ):
+            with self.subTest(pair=pair):
+                self.assertTrue(translator_bot._hy_mt3_translation_checks(*pair))
+
+    def test_repeated_verification_failure_changes_advice_within_a_day(self):
+        translator_bot.verification_failures.clear()
+        first, again = translator_bot.HY_MT3_VERIFICATION_FAILURE, translator_bot.HY_MT3_REPEAT_FAILURE
+        advice = translator_bot.verification_failure_advice
+        with patch.object(translator_bot.time, "monotonic", Mock(return_value=100.0)) as clock:
+            self.assertEqual(advice("chat-a", "ข้อความลับ"), first)
+            self.assertEqual(advice("chat-a", "ข้อความลับ"), again)
+            self.assertEqual(advice("chat-a", "ข้อความลับ"), again)
+            self.assertEqual(advice("chat-a", "ข้อความอื่น"), first)
+            self.assertEqual(advice("chat-b", "ข้อความลับ"), first)
+            self.assertNotIn("ข้อความลับ", repr(translator_bot.verification_failures))
+            clock.return_value += translator_bot.REPEAT_FAILURE_WINDOW
+            self.assertEqual(advice("chat-a", "ข้อความลับ"), first)
+            translator_bot.clear_verification_failure("chat-a", "ข้อความลับ")
+            self.assertEqual(advice("chat-a", "ข้อความลับ"), first)
+            for number in range(translator_bot.REPEAT_FAILURE_LIMIT + 10):
+                advice("chat-a", str(number))
+        self.assertEqual(len(translator_bot.verification_failures), translator_bot.REPEAT_FAILURE_LIMIT)
+        translator_bot.verification_failures.clear()
+
+    def test_message_flow_sends_repeat_advice_and_resets_after_success(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        translator_bot.verification_failures.clear()
+        failure = translator_bot.HyMT3VerificationError("Translation mismatch")
+        line = Mock()
+        with patch.object(translator_bot, "HY_MT3_VERIFY_TRANSLATIONS", True), \
+             patch.object(translator_bot, "line_bot_api", line), \
+             patch.object(translator_bot, "_translate_and_verify",
+                          side_effect=[failure, failure, "译文", failure]), \
+             patch.object(translator_bot, "append_session_turn"), \
+             patch.object(translator_bot, "enqueue_chat_log"):
+            for _ in range(4):
+                translator_bot.process_text_message("reply", SYNTHETIC_USER, "ข้อความทดสอบ", SYNTHETIC_GROUP)
+        self.assertEqual([call.args[1].text for call in line.reply_message.call_args_list], [
+            translator_bot.HY_MT3_VERIFICATION_FAILURE, translator_bot.HY_MT3_REPEAT_FAILURE,
+            "译文", translator_bot.HY_MT3_VERIFICATION_FAILURE,
+        ])
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
