@@ -109,8 +109,10 @@ def source_type_label(identifier):
 
 def provider_failure_label(error):
     detail = str(error).lower()
-    if type(error).__name__ == "HyMT3VerificationError":
+    if type(error).__name__ == "HyMT3TranslationMismatch":
         return "verify_rejected"
+    if type(error).__name__ == "HyMT3VerificationError":
+        return "verify_unavailable"
     if type(error).__name__ == "HyMT3TextLimitError":
         return "text_limit"
     if isinstance(error, (TimeoutError, requests.exceptions.Timeout)) or "deadline expired" in detail or "timed out" in detail:
@@ -192,7 +194,7 @@ HY_MT3_VERIFY_TRANSLATIONS = os.environ.get("HY_MT3_VERIFY_TRANSLATIONS") == "1"
 HY_MT3_REVIEW_SECONDS = 12
 HY_MT3_VERIFICATION_FAILURE = "ตรวจคำแปลไม่ผ่านครับ กรุณาลองส่งใหม่หรือแบ่งข้อความให้สั้นลง"
 HY_MT3_REPEAT_FAILURE = (
-    "แปลไม่ผ่าน 2 รอบแล้วครับ อาจมีศัพท์เฉพาะที่บอทไม่รู้จัก รบกวนลองพิมพ์อธิบายคำนั้นสั้นๆ เพิ่ม หรือแจ้งแอดมินช่วยตรวจ"
+    "ข้อความนี้แปลไม่ผ่านซ้ำครับ อาจมีศัพท์เฉพาะที่บอทไม่รู้จัก รบกวนลองพิมพ์อธิบายคำนั้นสั้นๆ เพิ่ม หรือแจ้งแอดมินช่วยตรวจ"
 )
 REPEAT_FAILURE_WINDOW = 24 * 60 * 60
 REPEAT_FAILURE_LIMIT = 512
@@ -903,6 +905,10 @@ class HyMT3VerificationError(RuntimeError):
     pass
 
 
+class HyMT3TranslationMismatch(HyMT3VerificationError):
+    pass
+
+
 _CHINESE_DIGITS = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
 _THAI_DIGITS = dict(zip(("ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"), range(10)))
 _THAI_DIGIT_PATTERN = "|".join(_THAI_DIGITS)
@@ -1210,7 +1216,7 @@ def _translate_and_verify(system_prompt, history, source, deadline, delayed):
         raise HyMT3VerificationError("Checked retry could not complete") from None
     result = _hy_mt3_polish_verified_candidate(source, result)
     if not _hy_mt3_verify_translation(system_prompt, source, result, review_deadline):
-        raise HyMT3VerificationError("Translation mismatch")
+        raise HyMT3TranslationMismatch("Translation mismatch")
     return result
 
 
@@ -1672,7 +1678,8 @@ def _process_text_message(reply_token: str, user_id: str, text: str, target_id: 
         print(f"event=message status=provider_error category={category}")
         advice = None
         if verify_translation and isinstance(e, HyMT3VerificationError):
-            advice = verification_failure_advice(session_key, query_text)
+            advice = (verification_failure_advice(session_key, query_text)
+                      if isinstance(e, HyMT3TranslationMismatch) else HY_MT3_VERIFICATION_FAILURE)
         elif isinstance(e, HyMT3TextLimitError):
             advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
         if delayed_reply:

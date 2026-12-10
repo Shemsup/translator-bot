@@ -1461,7 +1461,7 @@ class TranslatorBotTest(unittest.TestCase):
 
     def test_thum_glossary_gives_the_thai_evening_hour(self):
         prompt = "<glossary>\n" + translator_bot.load_local_glossary() + "\n</glossary>"
-        for number, hour in enumerate((19, 20, 21, 22), start=1):
+        for number, hour in enumerate((19, 20, 21, 22, 23), start=1):
             for term in (f"{number} ทุ่ม", f"{number}ทุ่ม"):
                 with self.subTest(term=term):
                     notes = translator_bot._hy_mt3_relevant_glossary(prompt, term + "ลงปูนขาว", "thai")
@@ -1514,7 +1514,7 @@ class TranslatorBotTest(unittest.TestCase):
         translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
         translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
         translator_bot.verification_failures.clear()
-        failure = translator_bot.HyMT3VerificationError("Translation mismatch")
+        failure = translator_bot.HyMT3TranslationMismatch("Translation mismatch")
         line = Mock()
         with patch.object(translator_bot, "HY_MT3_VERIFY_TRANSLATIONS", True), \
              patch.object(translator_bot, "line_bot_api", line), \
@@ -1528,6 +1528,65 @@ class TranslatorBotTest(unittest.TestCase):
             translator_bot.HY_MT3_VERIFICATION_FAILURE, translator_bot.HY_MT3_REPEAT_FAILURE,
             "译文", translator_bot.HY_MT3_VERIFICATION_FAILURE,
         ])
+
+    def test_repeated_verifier_timeouts_are_not_counted_as_mismatch(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        translator_bot.verification_failures.clear()
+        line = Mock()
+
+        def timeout(url, **kwargs):
+            raise requests.exceptions.ReadTimeout("fixture")
+
+        with patch.object(translator_bot, "HY_MT3_VERIFY_TRANSLATIONS", True), \
+             patch.object(translator_bot, "line_bot_api", line), \
+             patch.object(translator_bot, "load_hy_mt3_api_key", return_value="fixture"), \
+             patch.object(translator_bot.requests, "Session", return_value=FakeSession(timeout)), \
+             patch.object(translator_bot, "call_hy_mt3_generate", return_value="请确认。"), \
+             patch("builtins.print") as printed:
+            for _ in range(2):
+                translator_bot.process_text_message("reply", SYNTHETIC_USER, "กรุณายืนยัน", SYNTHETIC_GROUP)
+        self.assertEqual([call.args[1].text for call in line.reply_message.call_args_list],
+                         [translator_bot.HY_MT3_VERIFICATION_FAILURE] * 2)
+        self.assertEqual(translator_bot.verification_failures, {})
+        messages = [call.args[0] for call in printed.call_args_list]
+        self.assertEqual(messages.count("event=message status=provider_error category=verify_unavailable"), 2)
+        self.assertNotIn("event=message status=provider_error category=verify_rejected", messages)
+
+    def test_only_a_final_mismatch_is_counted_across_every_failure_path(self):
+        translator_bot.TRANSLATION_PROVIDER = "hy_mt3_local"
+        translator_bot.ALLOWED_USER_ID = SYNTHETIC_GROUP
+        clock = Mock(return_value=0)
+
+        def late_pass(*args):
+            clock.return_value += 100
+            return True
+
+        def slow_reject(*args):
+            clock.return_value += 30
+            return False
+
+        for name, generate, review, counted in (
+                ("no time to retry", ["译文"], slow_reject, 0),
+                ("retry failed", ["译文", RuntimeError("fixture")], [False], 0),
+                ("deadline after pass", ["译文"], late_pass, 0),
+                ("retry review unavailable", ["译文", "译文"],
+                 [False, translator_bot.HyMT3VerificationError("unavailable")], 0),
+                ("mismatch", ["译文", "译文"], [False, False], 1),
+        ):
+            with self.subTest(name):
+                translator_bot.verification_failures.clear()
+                clock.return_value = 0
+                line = Mock()
+                with patch.object(translator_bot, "HY_MT3_VERIFY_TRANSLATIONS", True), \
+                     patch.object(translator_bot.time, "monotonic", clock), \
+                     patch.object(translator_bot, "line_bot_api", line), \
+                     patch.object(translator_bot, "call_hy_mt3_generate", side_effect=generate), \
+                     patch.object(translator_bot, "_hy_mt3_verify_translation", side_effect=review):
+                    translator_bot.process_text_message("reply", SYNTHETIC_USER, "ข้อความทดสอบ", SYNTHETIC_GROUP)
+                self.assertEqual(line.reply_message.call_args.args[1].text, translator_bot.HY_MT3_VERIFICATION_FAILURE)
+                self.assertEqual(len(translator_bot.verification_failures), counted)
+        translator_bot.verification_failures.clear()
 
     def test_local_health_requires_matching_worker_readiness_key(self):
         client = translator_bot.app.test_client()
@@ -1642,7 +1701,8 @@ class DiagnosticsTest(unittest.TestCase):
     def test_provider_failures_use_fixed_categories_without_error_text(self):
         allowed = "C" + "1" * 32
         cases = [
-            (translator_bot.HyMT3VerificationError("secret-key mismatch"), "verify_rejected"),
+            (translator_bot.HyMT3TranslationMismatch("secret-key mismatch"), "verify_rejected"),
+            (translator_bot.HyMT3VerificationError("secret-key unavailable"), "verify_unavailable"),
             (translator_bot.HyMT3TextLimitError("secret-key too long"), "text_limit"),
             (RuntimeError("Local Hy-MT3 translation deadline expired"), "timeout"),
             (requests.exceptions.ReadTimeout("secret-key https://secret.invalid"), "timeout"),
@@ -1657,7 +1717,7 @@ class DiagnosticsTest(unittest.TestCase):
                 translator_bot.process_text_message("rtok", self.RAW_USER, "private text", allowed)
             self.assertIn(f"event=message status=provider_error category={_label}", [c.args[0] for c in printed.call_args_list])
         failures = self._snapshot()["provider_failure"]
-        self.assertEqual(failures, {"verify_rejected": 1, "text_limit": 1, "timeout": 2, "request_failed": 1, "config": 1, "other": 1})
+        self.assertEqual(failures, {"verify_rejected": 1, "verify_unavailable": 1, "text_limit": 1, "timeout": 2, "request_failed": 1, "config": 1, "other": 1})
         self.assertNotIn("secret", json.dumps(self._snapshot()))
 
     def test_line_reply_rejection_separates_http_status_classes(self):
