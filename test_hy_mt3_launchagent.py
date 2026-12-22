@@ -11,7 +11,7 @@ SCRIPT = OPS / "hy_mt3_launchagent.sh"
 
 
 STUBS = {
-    "launchctl": 'echo "launchctl $*" >> "$STUB_LOG"\n[ "$1" = bootstrap ] && [ -n "$FAIL_BOOTSTRAP" ] && exit 5\nexit 0\n',
+    "launchctl": 'echo "launchctl $*" >> "$STUB_LOG"\n[ "$1" = print ] && [ -z "$LOADED" ] && exit 113\n[ "$1" = bootstrap ] && [ -n "$FAIL_BOOTSTRAP" ] && exit 5\nexit 0\n',
     "lsof": 'state=$(/bin/ps -p "$MODEL_PID" -o stat= 2>/dev/null)\ncase "$state" in ""|Z*) ;; *) echo "$MODEL_PID" ;; esac\nexit 0\n',
     "ps": 'echo llama-server\n',
     "nohup": 'echo "nohup $1" >> "$STUB_LOG"\n',
@@ -65,7 +65,7 @@ class ModelLaunchAgentTest(unittest.TestCase):
 
 
 class InstallRollbackTest(unittest.TestCase):
-    def run_install(self, launch_agents=True, fail_bootstrap=False, healthy=False):
+    def run_install(self, launch_agents=True, fail_bootstrap=False, healthy=False, stubborn=False, command=("install", "--confirm"), loaded=False):
         with tempfile.TemporaryDirectory() as home:
             stubs = Path(home) / "stubs"
             stubs.mkdir()
@@ -76,20 +76,24 @@ class InstallRollbackTest(unittest.TestCase):
                 (Path(home) / "Library/LaunchAgents").mkdir(parents=True)
             log = Path(home) / "calls.log"
             log.write_text("")
-            model = subprocess.Popen(["sleep", "120"])
-            env = {**os.environ, "HOME": home, "PATH": f"{stubs}:{os.environ['PATH']}", "STUB_LOG": str(log), "MODEL_PID": str(model.pid)}
+            model = subprocess.Popen(["sh", "-c", 'trap "" TERM; while :; do sleep 1; done'] if stubborn else ["sleep", "120"])
+            env = {**os.environ, "HOME": home, "PATH": f"{stubs}:{os.environ['PATH']}", "STUB_LOG": str(log), "MODEL_PID": str(model.pid), "HY_MT3_STOP_WAIT": "2"}
+            if loaded:
+                env["LOADED"] = "1"
             if fail_bootstrap:
                 env["FAIL_BOOTSTRAP"] = "1"
             if healthy:
                 env["HEALTH_UP"] = "1"
             try:
-                result = subprocess.run([str(SCRIPT), "install", "--confirm"], capture_output=True, text=True, env=env, timeout=120)
+                result = subprocess.run([str(SCRIPT), *command], capture_output=True, text=True, env=env, timeout=120)
                 try:
                     model.wait(timeout=2)
                     stopped = True
                 except subprocess.TimeoutExpired:
                     stopped = False
-                installed = (Path(home) / "Library/LaunchAgents/th.shem.hy-mt3-model.plist").exists()
+                plist = Path(home) / "Library/LaunchAgents/th.shem.hy-mt3-model.plist"
+                installed = plist.exists()
+                self.mode = oct(plist.stat().st_mode & 0o777) if installed else None
                 return result, log.read_text(), stopped, installed
             finally:
                 model.kill()
@@ -109,7 +113,8 @@ class InstallRollbackTest(unittest.TestCase):
         self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
         self.assertFalse(stopped)
         self.assertNotIn("nohup", calls)
-        self.assertNotIn("launchctl", calls)
+        self.assertNotIn("bootstrap", calls)
+        self.assertNotIn("bootout", calls)
 
     def test_successful_install_does_not_roll_back(self):
         result, calls, stopped, installed = self.run_install(healthy=True)
@@ -119,6 +124,28 @@ class InstallRollbackTest(unittest.TestCase):
         self.assertIn("launchctl bootstrap", calls)
         self.assertNotIn("bootout", calls)
         self.assertNotIn("nohup", calls)
+        self.assertEqual(self.mode, "0o600")
+
+    def test_manual_model_that_ignores_stop_is_left_running_and_not_duplicated(self):
+        result, calls, stopped, installed = self.run_install(stubborn=True)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertFalse(stopped)
+        self.assertFalse(installed)
+        self.assertNotIn("nohup", calls)
+        self.assertNotIn("bootstrap", calls)
+
+    def test_rollback_with_the_port_still_held_starts_nothing_and_fails(self):
+        result, calls, stopped, installed = self.run_install(stubborn=True, command=("rollback",))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("nohup", calls)
+        self.assertNotIn("restored", result.stdout)
+        self.assertIn("still occupied", result.stdout)
+
+    def test_install_refuses_when_the_job_is_already_loaded(self):
+        result, calls, stopped, installed = self.run_install(loaded=True)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertFalse(stopped)
+        self.assertNotIn("bootstrap", calls)
 
 
 if __name__ == "__main__":
