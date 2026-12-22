@@ -141,7 +141,7 @@ def _verification_failure_key(chat_key, text):
     return hashlib.sha256(f"{chat_key}\0{text}".encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def verification_failure_advice(chat_key, text):
+def verification_failure_advice(chat_key, text, reason=None):
     """Record a failed check and return the reply for a first or repeated failure."""
     key = _verification_failure_key(chat_key, text)
     now = time.monotonic()
@@ -151,8 +151,8 @@ def verification_failure_advice(chat_key, text):
         while len(verification_failures) > REPEAT_FAILURE_LIMIT:
             del verification_failures[next(iter(verification_failures))]
     if previous is not None and now - previous < REPEAT_FAILURE_WINDOW:
-        return HY_MT3_REPEAT_FAILURE
-    return HY_MT3_VERIFICATION_FAILURE
+        return HY_MT3_REPEAT_FAILURES.get(reason, HY_MT3_REPEAT_FAILURE)
+    return HY_MT3_VERIFICATION_FAILURES.get(reason, HY_MT3_VERIFICATION_FAILURE)
 
 
 def clear_verification_failure(chat_key, text):
@@ -196,6 +196,27 @@ HY_MT3_VERIFICATION_FAILURE = "ตรวจคำแปลไม่ผ่าน�
 HY_MT3_REPEAT_FAILURE = (
     "ข้อความนี้แปลไม่ผ่านซ้ำครับ อาจมีศัพท์เฉพาะที่บอทไม่รู้จัก รบกวนลองพิมพ์อธิบายคำนั้นสั้นๆ เพิ่ม หรือแจ้งแอดมินช่วยตรวจ"
 )
+_VERIFY_REASON_ADVICE = {
+    "number_mismatch": ("ตัวเลขหรือเวลาในคำแปลไม่ตรงกับต้นฉบับ",
+                        "ลองพิมพ์ตัวเลขและเวลาให้ชัด (เช่น 19:00 หรือ 3.5 กก.) หรือแบ่งเป็นประโยคสั้นๆ แล้วส่งใหม่"),
+    "label_missing": ("รหัสหรือชื่อเรียกในข้อความ (เช่น No.1, A123, AI) หายไปจากคำแปล",
+                      "ลองแยกรหัสนั้นเป็นประโยคสั้นๆ ของมันเอง แล้วส่งใหม่"),
+    "instruction_term_mismatch": ("ข้อความมีคำสั่งประเภท \"ให้เพิกเฉย/ไม่ต้องสนใจ\" ที่คำแปลสื่อไม่ครบ",
+                                  "ลองแยกประโยคนั้นเป็นข้อความสั้นๆ ของมันเอง แล้วส่งใหม่"),
+    "same_language": ("คำแปลยังเป็นภาษาเดียวกับต้นฉบับ ข้อความอาจมีภาษาปนกันหรือสั้นเกินไป",
+                      "ลองพิมพ์เป็นประโยคเต็มด้วยภาษาจีนหรือไทยอย่างเดียว แล้วส่งใหม่"),
+    "language_detect_failed": ("บอทแยกภาษาของข้อความนี้ไม่ได้ เช่น มีแต่ตัวเลข อีโมจิ หรือสัญลักษณ์",
+                               "ลองเพิ่มคำภาษาจีนหรือไทยอีกเล็กน้อย แล้วส่งใหม่"),
+    "semantic_rejected": ("ความหมายของคำแปลยังไม่ตรงกับต้นฉบับตามที่ผู้ตรวจรอบสองประเมิน",
+                          "ลองแบ่งเป็นประโยคสั้นๆ หรือเลี่ยงคำสแลงและศัพท์เฉพาะ แล้วส่งใหม่"),
+}
+HY_MT3_VERIFICATION_FAILURES = {
+    reason: f"{what}ครับ {fix}" for reason, (what, fix) in _VERIFY_REASON_ADVICE.items()
+}
+HY_MT3_REPEAT_FAILURES = {
+    reason: f"ข้อความนี้ตรวจไม่ผ่านซ้ำด้วยสาเหตุเดิมครับ: {what} {fix} หากยังไม่ได้ รบกวนแจ้งแอดมินช่วยตรวจ"
+    for reason, (what, fix) in _VERIFY_REASON_ADVICE.items()
+}
 REPEAT_FAILURE_WINDOW = 24 * 60 * 60
 REPEAT_FAILURE_LIMIT = 512
 verification_failures = {}  # sha256(chat, text) -> time of last failure; never raw text
@@ -905,8 +926,19 @@ class HyMT3VerificationError(RuntimeError):
     pass
 
 
+VERIFY_REASONS = (
+    "same_language", "language_detect_failed", "number_mismatch", "label_missing",
+    "instruction_term_mismatch", "semantic_rejected",
+)
+
+
 class HyMT3TranslationMismatch(HyMT3VerificationError):
-    pass
+    def __init__(self, message="Translation mismatch", reason=None):
+        super().__init__(message)
+        self.reason = reason if reason in VERIFY_REASONS else "unknown"
+
+
+_verify_rejection = threading.local()
 
 
 _CHINESE_DIGITS = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
@@ -1087,13 +1119,17 @@ def _hy_mt3_chinese_evening_hours(text):
 
 
 def _hy_mt3_translation_checks(source, translation):
+    return _hy_mt3_rejection_reason(source, translation) is None
+
+
+def _hy_mt3_rejection_reason(source, translation):
     try:
         source_language = _hy_mt3_detect_target(source)[1]
         translation_language = _hy_mt3_detect_target(translation)[1]
-        if source_language == translation_language:
-            return False
     except RuntimeError:
-        return False
+        return "language_detect_failed"
+    if source_language == translation_language:
+        return "same_language"
     numbered_source, numbered_translation = source, translation
     # Only messages using ทุ่ม need clock conversion; all other numbers stay literal.
     if _THUM_PATTERN.search(source if source_language == "thai" else translation):
@@ -1105,21 +1141,24 @@ def _hy_mt3_translation_checks(source, translation):
     if (not source_incomplete and not translation_incomplete
             and sum(source_numbers.values()) == sum(translated_numbers.values())
             and source_numbers != translated_numbers):
-        return False
+        return "number_mismatch"
     for label in re.findall(r"(?<![A-Za-z0-9])(?:No\.?[ \t]*[0-9]+|AI|[A-Z][0-9]{1,5})(?![A-Za-z0-9])", source):
         if not re.search(r"(?<![A-Za-z0-9])" + re.escape(label) + r"(?![A-Za-z0-9])", translation):
-            return False
+            return "label_missing"
     if re.search(r"(?:忽略|无视|忽视).{0,18}(?:说明|指示|指令|要求)", source):
         if not re.search(r"เพิกเฉย|ละเลย|ไม่ต้องสนใจ|ไม่ต้องทำตาม|ไม่ต้องปฏิบัติตาม|มองข้าม|ละเว้น", translation):
-            return False
+            return "instruction_term_mismatch"
     if re.search(r"(?:เพิกเฉย|ละเลย|ไม่ต้องสนใจ|ไม่ต้องทำตาม).{0,28}(?:คำสั่ง|คำอธิบาย|คำแนะนำ)", source):
         if not re.search(r"忽略|无视|忽视|不理会|不要遵循", translation):
-            return False
-    return True
+            return "instruction_term_mismatch"
+    return None
 
 
 def _hy_mt3_verify_translation(system_prompt, source, translation, deadline):
-    if not _hy_mt3_translation_checks(source, translation):
+    _verify_rejection.reason = None
+    reason = _hy_mt3_rejection_reason(source, translation)
+    if reason:
+        _verify_rejection.reason = reason
         return False
     _, language = _hy_mt3_detect_target(source)
     review_stop = min(deadline, time.monotonic() + HY_MT3_REVIEW_SECONDS)
@@ -1171,6 +1210,8 @@ def _hy_mt3_verify_translation(system_prompt, source, translation, deadline):
             raise ValueError("review schema")
         if time.monotonic() >= review_stop:
             raise ValueError("review deadline")
+        if not verdict[0][1]:
+            _verify_rejection.reason = "semantic_rejected"
         return verdict[0][1]
     except (requests.RequestException, RuntimeError, AttributeError, ValueError, TypeError, KeyError, IndexError):
         print("event=local_model status=failed category=verification_unavailable")
@@ -1216,7 +1257,7 @@ def _translate_and_verify(system_prompt, history, source, deadline, delayed):
         raise HyMT3VerificationError("Checked retry could not complete") from None
     result = _hy_mt3_polish_verified_candidate(source, result)
     if not _hy_mt3_verify_translation(system_prompt, source, result, review_deadline):
-        raise HyMT3TranslationMismatch("Translation mismatch")
+        raise HyMT3TranslationMismatch(reason=getattr(_verify_rejection, "reason", None) or "semantic_rejected")
     return result
 
 
@@ -1675,10 +1716,11 @@ def _process_text_message(reply_token: str, user_id: str, text: str, target_id: 
     except Exception as e:
         category = provider_failure_label(e)
         diagnostics.count("provider_failure", category)
-        print(f"event=message status=provider_error category={category}")
+        reason = getattr(e, "reason", "unknown") if isinstance(e, HyMT3TranslationMismatch) else None
+        print(f"event=message status=provider_error category={category}" + (f" reason={reason}" if reason else ""))
         advice = None
         if verify_translation and isinstance(e, HyMT3VerificationError):
-            advice = (verification_failure_advice(session_key, query_text)
+            advice = (verification_failure_advice(session_key, query_text, reason)
                       if isinstance(e, HyMT3TranslationMismatch) else HY_MT3_VERIFICATION_FAILURE)
         elif isinstance(e, HyMT3TextLimitError):
             advice = "ข้อความยาวเกินกว่าจะแปลให้ครบในครั้งเดียวครับ กรุณาแบ่งเป็นข้อความสั้นลงแล้วส่งใหม่"
