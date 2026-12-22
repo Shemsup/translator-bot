@@ -37,14 +37,18 @@ install() {
   local pid=$(model_pid)
   if [[ -n $pid ]]; then
     [[ $(ps -p $pid -o comm=) == *llama-server ]] || { echo "refused: port $PORT is held by another program"; exit 4; }
-    kill -TERM $pid
-    for _ in {1..20}; do [[ -z $(model_pid) ]] && break; sleep 1; done
-    [[ -z $(model_pid) ]] || { echo "refused: manual model did not stop"; exit 5; }
   fi
   mkdir -p "$LOGS"
-  cp "$SRC" "$DEST"
-  launchctl bootstrap $DOMAIN "$DEST"
-  if wait_healthy; then echo "model up under launchd"; else echo "model not healthy, rolling back"; rollback; exit 6; fi
+  cp "$SRC" "$DEST" || { rm -f "$DEST"; echo "could not install the plist, manual model untouched"; exit 6; }
+  local fail='{ echo "install failed, rolling back"; rollback; exit 6; }'
+  if [[ -n $pid ]]; then
+    kill -TERM $pid || eval $fail
+    for _ in {1..20}; do [[ -z $(model_pid) ]] && break; sleep 1; done
+    [[ -z $(model_pid) ]] || eval $fail
+  fi
+  launchctl bootstrap $DOMAIN "$DEST" || eval $fail
+  wait_healthy || eval $fail
+  echo "model up under launchd"
 }
 
 rollback() {

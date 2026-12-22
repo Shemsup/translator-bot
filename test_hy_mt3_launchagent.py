@@ -1,11 +1,22 @@
 from pathlib import Path
 import plistlib
+import os
 import subprocess
+import tempfile
 import unittest
 
 OPS = Path(__file__).parent / "ops"
 PLIST = OPS / "th.shem.hy-mt3-model.plist"
 SCRIPT = OPS / "hy_mt3_launchagent.sh"
+
+
+STUBS = {
+    "launchctl": 'echo "launchctl $*" >> "$STUB_LOG"\n[ "$1" = bootstrap ] && [ -n "$FAIL_BOOTSTRAP" ] && exit 5\nexit 0\n',
+    "lsof": 'state=$(/bin/ps -p "$MODEL_PID" -o stat= 2>/dev/null)\ncase "$state" in ""|Z*) ;; *) echo "$MODEL_PID" ;; esac\nexit 0\n',
+    "ps": 'echo llama-server\n',
+    "nohup": 'echo "nohup $1" >> "$STUB_LOG"\n',
+    "curl": '[ -n "$HEALTH_UP" ] || grep -q "^nohup" "$STUB_LOG" && printf 200 || printf 000\n',
+}
 
 
 def load():
@@ -51,6 +62,63 @@ class ModelLaunchAgentTest(unittest.TestCase):
     def test_script_check_passes_on_this_machine(self):
         result = subprocess.run([str(SCRIPT), "check"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class InstallRollbackTest(unittest.TestCase):
+    def run_install(self, launch_agents=True, fail_bootstrap=False, healthy=False):
+        with tempfile.TemporaryDirectory() as home:
+            stubs = Path(home) / "stubs"
+            stubs.mkdir()
+            for name, body in STUBS.items():
+                (stubs / name).write_text("#!/bin/sh\n" + body)
+                (stubs / name).chmod(0o755)
+            if launch_agents:
+                (Path(home) / "Library/LaunchAgents").mkdir(parents=True)
+            log = Path(home) / "calls.log"
+            log.write_text("")
+            model = subprocess.Popen(["sleep", "120"])
+            env = {**os.environ, "HOME": home, "PATH": f"{stubs}:{os.environ['PATH']}", "STUB_LOG": str(log), "MODEL_PID": str(model.pid)}
+            if fail_bootstrap:
+                env["FAIL_BOOTSTRAP"] = "1"
+            if healthy:
+                env["HEALTH_UP"] = "1"
+            try:
+                result = subprocess.run([str(SCRIPT), "install", "--confirm"], capture_output=True, text=True, env=env, timeout=120)
+                try:
+                    model.wait(timeout=2)
+                    stopped = True
+                except subprocess.TimeoutExpired:
+                    stopped = False
+                installed = (Path(home) / "Library/LaunchAgents/th.shem.hy-mt3-model.plist").exists()
+                return result, log.read_text(), stopped, installed
+            finally:
+                model.kill()
+                model.wait()
+
+    def test_failed_bootstrap_after_the_manual_model_stopped_restores_it(self):
+        result, calls, stopped, installed = self.run_install(fail_bootstrap=True)
+        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertTrue(stopped)
+        self.assertIn("launchctl bootstrap", calls)
+        self.assertIn("launchctl bootout", calls)
+        self.assertIn("nohup", calls)
+        self.assertFalse(installed)
+
+    def test_failed_plist_copy_leaves_the_manual_model_running(self):
+        result, calls, stopped, installed = self.run_install(launch_agents=False)
+        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertFalse(stopped)
+        self.assertNotIn("nohup", calls)
+        self.assertNotIn("launchctl", calls)
+
+    def test_successful_install_does_not_roll_back(self):
+        result, calls, stopped, installed = self.run_install(healthy=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(stopped)
+        self.assertTrue(installed)
+        self.assertIn("launchctl bootstrap", calls)
+        self.assertNotIn("bootout", calls)
+        self.assertNotIn("nohup", calls)
 
 
 if __name__ == "__main__":
