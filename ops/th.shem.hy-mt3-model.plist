@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>th.shem.hy-mt3-model</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/shem/OpenBot/Agents/agent-9244850c-e5d1-43ac-8b37-e53e8736750f/translator-hy-mt3-trial/llama-b12962/llama-server</string>
+    <string>-m</string>
+    <string>/Users/shem/OpenBot/Agents/agent-9244850c-e5d1-43ac-8b37-e53e8736750f/translator-hy-mt3-trial/Hy-MT3-7B-Q4_K_M.gguf</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>51337</string>
+    <string>--api-key-file</string>
+    <string>/Users/shem/OpenBot/Agents/agent-9244850c-e5d1-43ac-8b37-e53e8736750f/translator-hy-mt3-trial/local-runtime/api.key</string>
+    <string>--no-ui</string>
+    <string>-c</string>
+    <string>2048</string>
+    <string>-np</string>
+    <string>1</string>
+    <string>--sleep-idle-seconds</string>
+    <string>60</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/shem/OpenBot/Agents/agent-9244850c-e5d1-43ac-8b37-e53e8736750f/translator-hy-mt3-trial/llama-b12962</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ExitTimeOut</key>
+  <integer>20</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/shem/Library/Logs/shem-translator/hy-mt3-model.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/shem/Library/Logs/shem-translator/hy-mt3-model.log</string>
+</dict>
+</plist>
